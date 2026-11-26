@@ -34,6 +34,20 @@ slotmap = "1"
 ash = "0.38"
 wayland-protocols-misc = { version = "0.3.12", features = ["client", "server"] }
 
+[package.metadata.deb]
+maintainer = "Jörg Schröder <projekt@lieraos.local>"
+section = "x11"
+priority = "optional"
+depends = "$auto"
+# No wayland-session file is shipped: on LieraOS odin is reached through the
+# "Ragnar (experimental)" session that ragnar-core provides; a standalone
+# "Odin" entry would present it as a second desktop environment. Standalone
+# installs can copy session/odin.desktop into /usr/share/wayland-sessions.
+assets = [
+    ["target/release/odin", "usr/bin/odin", "755"],
+    ["session/startodin", "usr/bin/startodin", "755"],
+]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
