@@ -598,6 +598,40 @@
   "offset" on thick-shadow sides (typically bottom/right on
   GTK); the hit-test correctly covers the whole buffer.
 
+## Roadmap — replacing labwc on the desktop
+
+The path from session entry to default compositor, in order.
+Everything above stays true; this is the sequencing.
+
+- [ ] Daily-UX blockers first (see Known issues): xdg_positioner
+      constraint solving (edge-anchored menus land unadjusted),
+      SSD grip zones + hover cursor feedback, cursor-shape chain
+      audit, dbus-update-activation-environment in the session
+      wrapper path
+- [ ] GPU screencopy path (see Protocols): dmabuf clients visible
+      in captures + output capture served from the rendered frame
+      via GPU readback — removes the last CPU composite on the hot
+      path ("everything hardware-accelerated" becomes literally
+      true) and unblocks ragnar-screenshot/OBS/portal captures
+- [ ] Settings surface: Ragnar Settings compositor panel drives
+      the full option depth (per-output layout policy, bindings,
+      input feel, renderer flags) through the config dir — the
+      inotify reload that already exists is the apply channel
+- [ ] Confirm-and-revert for risky changes: modeset/output
+      changes get a watchdog-protected provisional apply — no
+      confirm within N seconds restores the last working state
+      automatically (the display-settings pattern, one layer
+      down so it survives an unusable UI); settings keep a
+      last-known-good snapshot for manual rollback
+- [ ] Parallel-run soak: Odin as LightDM session entry alongside
+      labwc on the production machine; the known-issues list must
+      shrink, not grow, across real daily use
+- [ ] ISO switch: Odin as the default compositor on the live
+      image, labwc kept as a fallback session — the component
+      decoupling holds
+- [ ] Non-NVIDIA GPU validation (RADV/ANV, NVK on the Liera
+      kernel) before the switch ships to users
+
 ## Next
 
 - Validate the Vulkan path inside a real session end-to-end
@@ -631,7 +665,8 @@
   (the layout records the mode; the atomic modeset lands in
   the backend), hotplug head/finished events, live primary
   selection
-- D-Bus settings interface
+- D-Bus settings interface (+ commit/confirm channel for
+  watchdog-protected provisional applies — see roadmap)
 - ~~Optional SSD renderer for CSD-incapable clients~~ —
   landed: `ssd.rs` frame renderer + decoration negotiation
   pick SSD for `Auto`/`Server`

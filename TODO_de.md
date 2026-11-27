@@ -653,6 +653,44 @@
   unten/rechts bei GTK); der Hit-Test deckt den ganzen Buffer
   korrekt ab.
 
+## Roadmap — labwc auf dem Desktop ablösen
+
+Der Weg vom Session-Eintrag bis zum Standard-Compositor, in
+Reihenfolge. Alles oben bleibt gültig — das ist die Sequenz.
+
+- [ ] Zuerst die Alltags-UX-Blocker (siehe Bekannte Probleme):
+      xdg_positioner-Constraint-Solving (randverankerte Menüs
+      landen unangepasst), SSD-Grip-Zonen + Hover-Cursor-
+      Feedback, Cursor-Shape-Kette auditieren,
+      dbus-update-activation-environment im Session-Wrapper-Pfad
+- [ ] GPU-Screencopy-Pfad (siehe Protokolle): dmabuf-Clients in
+      Captures sichtbar + Output-Captures aus dem gerenderten
+      Frame per GPU-Readback — entfernt das letzte CPU-Composite
+      auf dem Hot-Path („alles hardwarebeschleunigt" wird
+      wörtlich wahr) und schaltet ragnar-screenshot/OBS/Portal-
+      Captures frei
+- [ ] Settings-Fläche: Ragnar-Settings-Compositor-Panel fährt
+      die volle Optionstiefe (pro-Output-Layout-Policy,
+      Bindings, Input-Feeling, Renderer-Flags) über das Config-
+      Verzeichnis — der existierende inotify-Reload ist der
+      Apply-Kanal
+- [ ] Confirm-and-Revert für riskante Änderungen: Modeset-/
+      Output-Änderungen bekommen ein watchdog-gesichertes
+      provisorisches Apply — ohne Confirm innerhalb von N
+      Sekunden wird der letzte funktionierende Zustand
+      automatisch restauriert (das Displaysettings-Muster, eine
+      Schicht tiefer, damit es eine unbenutzbare UI überlebt);
+      Settings halten einen last-known-good-Snapshot für
+      manuelles Zurückspielen
+- [ ] Parallelbetrieb-Soak: Odin als LightDM-Session-Eintrag
+      neben labwc auf dem Produktivsystem; die Known-Issues-
+      Liste muss im echten Alltag schrumpfen, nicht wachsen
+- [ ] ISO-Switch: Odin als Standard-Compositor auf dem Live-
+      Image, labwc bleibt als Fallback-Session — die
+      Komponenten-Entkopplung trägt es
+- [ ] Nicht-NVIDIA-GPU-Validierung (RADV/ANV, NVK auf dem
+      Liera-Kernel), bevor der Switch an Nutzer geht
+
 ## Als Nächstes
 
 - Den Vulkan-Pfad in einer echten Session End-to-End validieren
@@ -687,7 +725,8 @@
   Apply (das Layout speichert den Modus; das atomare Modeset
   landet im Backend), Hotplug-Head-/Finished-Events, live
   wählbarer Primary-Output
-- D-Bus-Settings-Schnittstelle
+- D-Bus-Settings-Schnittstelle (+ Commit-/Confirm-Kanal für
+  watchdog-gesicherte provisorische Applies — siehe Roadmap)
 - ~~Optionaler SSD-Renderer für CSD-unfähige Clients~~ —
   gelandet: `ssd.rs` Frame-Renderer + Dekorations-Verhandlung
   wählt SSD für `Auto`/`Server`
