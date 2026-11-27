@@ -691,6 +691,42 @@ Reihenfolge. Alles oben bleibt gültig — das ist die Sequenz.
 - [ ] Nicht-NVIDIA-GPU-Validierung (RADV/ANV, NVK auf dem
       Liera-Kernel), bevor der Switch an Nutzer geht
 
+## Vision — Spatial Desktop („Odin City")
+
+Der dritte Layout-Modus neben Floating und Tiling: ein
+optionaler 3D-Raum, den der Benutzer bewusst betritt — kein
+reiner 3D-Compositor. Inspiration: die Gibson-Szene aus
+*Hackers* (1995) — die Stadt, die zu Schaltkreisen wird,
+Türme als Datenstrukturen. Drei Schichten, nur eine davon
+Compositor-Arbeit:
+
+- [ ] **Chip-Stadt-Launcher (App)** — ein Fullscreen-/
+      Layer-Shell-Wayland-Client, der die Schaltkreis-Stadt
+      rendert; Raycast-Treffer auf Chips starten Apps via
+      xdg_activation (Kamerafahrt hinein → Valkyrie öffnet).
+      Null Compositor-Arbeit — jede Surface ist bereits eine
+      Vulkan-Textur, die Stadt ist nur ein Client.
+- [ ] **fsv-artiger 3D-Dateinavigator (App)** — Verzeichnisse
+      als Gebäude, in die der Benutzer hineinfliegt, pro Klick
+      tiefer. Das Jurassic-Park-`fsv` auf modernem Vulkan neu
+      gebaut; Kandidat für einen Valkyrie-„Stadt-Ansichts"-
+      Modus. Die Herausforderung ist der Baum-Layout-
+      Algorithmus für große Verzeichnisse, nicht 3D.
+- [ ] **Fenster im 3D-Raum (Compositor)** — echte Clients auf
+      3D-Quads unter einer perspektivischen Kamera. Das Rendern
+      ist der kleine Teil (eine andere Projektionsmatrix —
+      Wayland-Surfaces sind schon dmabuf/Vulkan-Importe); die
+      echten Kosten sind Input: inverse Projektion des Pointer-
+      Strahls in den transformierten Raum für korrektes
+      Hit-Testing plus Fokus-/Grab-Semantik. Erst wenn der 2D-
+      Desktop felsenfest steht — strikt opt-in, wie Floating und
+      Tiling heute pro Output.
+
+Warum Odin dafür der richtige Ort ist: jede Wayland-Surface
+ist bereits eine GPU-Textur — ein Compositor der labwc-Klasse
+könnte das nie günstig; den kompletten Vulkan-Render-Pfad zu
+besitzen ist genau das, was es machbar macht.
+
 ## Als Nächstes
 
 - Den Vulkan-Pfad in einer echten Session End-to-End validieren

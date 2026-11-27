@@ -632,6 +632,38 @@ Everything above stays true; this is the sequencing.
 - [ ] Non-NVIDIA GPU validation (RADV/ANV, NVK on the Liera
       kernel) before the switch ships to users
 
+## Vision — spatial desktop ("Odin City")
+
+The third layout mode next to Floating and Tiling: an optional
+3D space the user enters deliberately — not a 3D-only
+compositor. Inspiration: the Gibson scene in *Hackers* (1995) —
+the city dissolving into circuit boards, towers as data
+structures. Three layers, only one of them compositor work:
+
+- [ ] **Chip-city launcher (app)** — a fullscreen/layer-shell
+      Wayland client rendering the circuit-city; raycast hits on
+      chips launch apps via xdg_activation (camera fly-in →
+      Valkyrie opens). Zero compositor work — every surface is
+      already a Vulkan texture, the city is just a client.
+- [ ] **fsv-style 3D filesystem navigator (app)** — directories
+      as buildings the user dives into, deeper per click. The
+      Jurassic-Park-era `fsv` rebuilt on modern Vulkan;
+      candidate for a Valkyrie "city view" mode. The hard part
+      is the tree-layout algorithm for huge directories, not 3D.
+- [ ] **Windows in 3D space (compositor)** — real clients on 3D
+      quads under a perspective camera. Rendering is the small
+      part (a different projection matrix — Wayland surfaces are
+      already dmabuf/Vulkan imports); the real cost is input:
+      inverse-projecting the pointer ray into transformed space
+      for correct hit-testing, plus focus/grab semantics. Only
+      after the 2D desktop is rock-solid — strictly opt-in,
+      like Floating and Tiling are per-output today.
+
+Why Odin is the right place for this: every Wayland surface is
+already a GPU texture — a labwc-class compositor could never do
+it cheaply; owning the full Vulkan render path is exactly what
+makes it feasible.
+
 ## Next
 
 - Validate the Vulkan path inside a real session end-to-end
