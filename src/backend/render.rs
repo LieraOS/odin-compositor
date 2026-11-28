@@ -50,8 +50,38 @@ pub struct Output {
     /// into one BO and a flip on the unchanged fb is a pure
     /// host round-trip (~27 ms on virtio-gpu).
     pub(crate) last_fb: Option<drm::control::framebuffer::Handle>,
+    /// Kernel `VRR_ENABLED` connector property handle — present
+    /// only when the driver exposes adaptive sync (amdgpu, i915;
+    /// the proprietary nvidia blob does not). The handle itself
+    /// is the capability: absent means output-management refuses
+    /// adaptive_sync rather than silently dropping it.
+    pub(crate) vrr_prop: Option<drm::control::property::Handle>,
+    /// Whether VRR is currently switched on — the layout mirrors
+    /// this for head.adaptive_sync events.
+    pub(crate) vrr_on: bool,
+    /// This output's CRTC+connector are leased out to a client
+    /// (wp_drm_lease_v1 — VR compositors driving the connector
+    /// directly). While set, we own nothing here: no blank, no
+    /// flip, no compositing — the kernel answers our ioctls with
+    /// EACCES anyway once the lessee takes over.
+    pub(crate) leased: bool,
+    /// Damage-sequence bound of the pixels currently on the CRTC
+    /// (or in flight to it). A pipelined backend can retire a
+    /// frame OLDER than what already landed — the present path
+    /// drops any offer whose bound is not strictly newer so the
+    /// screen can never visibly regress to a stale parity.
+    pub(crate) presented_seq: u64,
+    /// A page_flip the kernel accepted but hasn't completed —
+    /// legacy KMS allows exactly one in flight per CRTC and the
+    /// kernel reports completion via a PageFlip event (drained
+    /// on the frame tick). Set when the request succeeds;
+    /// guessing at pending state is what produced the EBUSY
+    /// denial storm, so the kernel's own signal gates retries.
+    /// The Instant is a watchdog: a driver that eats the event
+    /// unsticks after 500 ms instead of freezing the output.
+    pub(crate) flip_pending: Option<std::time::Instant>,
     pub(crate) crtc_set: bool,
-    /// The render backend — vulkan/gles/cpu chosen at creation;
+    /// The render backend — vulkan/cpu chosen at creation;
     /// produces the packed BGRA frame this output presents.
     pub(crate) backend: Box<dyn crate::renderer::Backend>,
     /// virtio-gpu only pushes guest memory to the host scanout on
@@ -63,6 +93,11 @@ pub struct Output {
     /// DRM_IOCTL_SET_MASTER while the old display server releases
     /// the card, then to give up rather than sit on a black screen.
     pub(crate) master_denials: u32,
+    /// Consecutive page_flip rejections — EBUSY while a flip is
+    /// pending is transient, but a permanent denial would freeze
+    /// the output at the last flipped fb; counted so a stall is
+    /// visible in the log instead of silently swallowing frames.
+    pub(crate) flip_denials: u32,
     /// Set when modesetting is permanently denied — the event loop
     /// exits cleanly so the display manager takes back over
     /// instead of the user facing a dead black screen.
@@ -113,6 +148,10 @@ pub struct Output {
     /// CPU mappings of `scan_dbs`, index-matched — the direct
     /// path's pixel pointer for dump/screencopy reads.
     pub(crate) scan_maps: Vec<*mut u8>,
+    /// The scanout-share bridge — capture consumers read the
+    /// GPU-rendered frames through it. Set once by main after
+    /// construction; None in nested mode (no scanout BOs there).
+    pub(crate) scanout_share: Option<crate::scanout::ScanoutShare>,
     /// The parity a page_flip most recently targeted — pending
     /// or freshly scanned, either way untouchable until a newer
     /// flip replaces it. Closes the race where get_crtc still
@@ -152,6 +191,10 @@ pub(crate) struct StagedPresent {
     pub px_ptr: *const u8,
     pub clip: DamageSet,
     pub fb: Option<drm::control::framebuffer::Handle>,
+    /// Damage-sequence bound of the staged pixels — the backend's
+    /// `presentable_seq()` at stage time. Feeds the monotonicity
+    /// guard in `present()`.
+    pub seq: u64,
 }
 
 /// Fold per-frame damage sets into one clip — `None` anywhere
@@ -196,6 +239,13 @@ impl Output {
     /// inside long render phases — input events drain and the
     /// cursor plane moves instead of freezing for the whole pass.
     pub fn frame(&mut self, comp: &mut crate::compositor::CompState, input: &mut input::Libinput) {
+        // Leased output — the CRTC+connector belong to the
+        // lessee (VR client). We own nothing: no blank ioctl, no
+        // flip, no compositing — the spec forbids touching leased
+        // objects until the lease ends.
+        if self.leased {
+            return;
+        }
         // zwlr_output_power_manager_v1 + output-management
         // disable — a powered-down or config-disabled output
         // blanks its CRTC once (`set_crtc(None)` is the legacy-KMS
@@ -228,6 +278,18 @@ impl Output {
         }
         let (w, h) = self.mode.size();
         let (w, h) = (w as u32, h as u32);
+        // A spatial output composites the live 3D scene — its
+        // billboards sample window TEXTURES, so a damage rect in
+        // another output's pixel space still means "content this
+        // screen shows changed". Global-space rect intersection
+        // cannot express that: any non-empty damage set anywhere
+        // touches a spatial output and repaints it whole.
+        let is_spatial = comp
+            .layout
+            .outputs
+            .get(&self.name)
+            .map(|o| o.policy == crate::wm::LayoutPolicy::Spatial)
+            .unwrap_or(false);
         // This frame's damage joins the queue BEFORE the render —
         // even a failed render keeps it for the next attempt.
         self.damage_seq += 1;
@@ -254,9 +316,14 @@ impl Output {
         let touches = |set: &DamageSet| -> bool {
             match set {
                 None => true,
-                Some(rs) => rs.iter().any(|&(x, y, rw, rh)| {
-                    x + rw > ox && y + rh > oy && x < ox + w as i32 && y < oy + h as i32
-                }),
+                Some(rs) => {
+                    if is_spatial {
+                        return !rs.is_empty();
+                    }
+                    rs.iter().any(|&(x, y, rw, rh)| {
+                        x + rw > ox && y + rh > oy && x < ox + w as i32 && y < oy + h as i32
+                    })
+                }
             }
         };
         // Drain the leading sets that are either provably inside
@@ -274,7 +341,17 @@ impl Output {
             }
         }
         let clip = if self.crtc_set {
-            union_damage(sets.iter().map(|e| e.1.clone()).collect())
+            if is_spatial {
+                // Drained damage anywhere = full scene repaint;
+                // nothing drained = no frame at all.
+                if sets.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    None
+                }
+            } else {
+                union_damage(sets.iter().map(|e| e.1.clone()).collect())
+            }
         } else {
             None // pre-modeset frames are always full
         };
@@ -318,7 +395,7 @@ impl Output {
                 }
             }
         }
-        let cover_clip: Option<Vec<(i32, i32, i32, i32)>> = if cover_full {
+        let cover_clip: Option<Vec<(i32, i32, i32, i32)>> = if cover_full || is_spatial {
             None
         } else {
             Some(crate::compositor::render::merge_damage(cover_rects))
@@ -405,6 +482,7 @@ impl Output {
             }
             if self.scan_fbs.len() == 3 {
                 tracing::info!(output = %self.name, "direct scanout: rendering into dumb BOs");
+                super::scanout_share::register(self);
             } else {
                 // Half-built state would mislead the flip path —
                 // everything imported so far unwinds here.
@@ -435,9 +513,22 @@ impl Output {
             if let Some(i) = self.flipped_parity {
                 blocked |= 1 << i;
             }
+            // A staged frame whose flip the pending gate deferred is
+            // still going to be scanned the moment its retry lands —
+            // the render pass must not pick its parity as a target,
+            // or the CRTC shows the clear color mid-draw (the red
+            // flicker). The staged fb rides along until the flip
+            // completes; only a newer staged frame replaces it.
+            if let Some(st) = &self.staged {
+                if let Some(fb) = st.fb {
+                    if let Some(i) = self.scan_fbs.iter().position(|&f| f == fb) {
+                        blocked |= 1 << i;
+                    }
+                }
+            }
         }
         // The backend produces the packed BGRA frame — vulkan when
-        // available, gles next, cpu last. In direct-scanout mode
+        // available, cpu last. In direct-scanout mode
         // the whole readback becomes the framebuffer, so the
         // drain must cover the full frame — a clip would leave
         // stale regions visible on the CRTC.
@@ -447,6 +538,9 @@ impl Output {
             ox: self.origin.0,
             oy: self.origin.1,
             name: self.name.clone(),
+            // Live layout policy — a spatial output draws the
+            // navigable 3D scene instead of flat 2D.
+            spatial: is_spatial,
         };
         let cover_arg = if self.scan_fbs.len() == 3 {
             None
@@ -539,6 +633,7 @@ impl Output {
             px_ptr,
             clip,
             fb: staged_fb,
+            seq: self.backend.presentable_seq(),
         });
     }
 
@@ -556,7 +651,25 @@ impl Output {
             return;
         };
         let t_present = std::time::Instant::now();
-        self.present(st.px_ptr, st.clip.as_deref(), comp, input, st.fb);
+        if !self.present(
+            st.px_ptr,
+            st.clip.as_deref(),
+            comp,
+            input,
+            st.fb,
+            st.seq,
+            "staged",
+        ) {
+            // Denied before the CRTC (EBUSY — a settle or earlier
+            // flip is still in flight). Dropping the frame here
+            // strands its wl_surface.frame callbacks: clients
+            // pacing on `done` then stop committing and the output
+            // freezes until unrelated damage wakes it. Re-stage
+            // the frame and re-arm the pass so the retry lands at
+            // the next vblank instead.
+            self.staged = Some(st);
+            comp.dirty = true;
+        }
         comp.stat_present_ms = comp
             .stat_present_ms
             .max(t_present.elapsed().as_secs_f64() * 1000.0);

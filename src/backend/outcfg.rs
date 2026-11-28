@@ -79,6 +79,7 @@ impl Output {
         self.last_fb = None;
         self.flipped_parity = None;
         self.scan_tried = false;
+        super::scanout_share::drop_entry(self);
         self.staged = None;
         self.pending_damage.clear();
         self.render_errors = 0;
@@ -90,6 +91,7 @@ impl Output {
                 ox: self.origin.0,
                 oy: self.origin.1,
                 name: self.name.clone(),
+                spatial: false,
             },
         );
         tracing::info!(output = %self.name, w, h, hz = mode.vrefresh(), "output re-modeset queued");
@@ -102,6 +104,28 @@ impl Output {
     pub fn set_pos(&mut self, x: i32, y: i32) {
         self.origin = (x, y);
         self.pending_damage.clear();
+    }
+
+    /// Toggle the connector's VRR_ENABLED property — the legacy
+    /// object-property ioctl, independent of the atomic commit
+    /// path. Returns false when the driver exposes no such
+    /// property or the set fails, so the caller can reconcile
+    /// the layout state instead of advertising a lie.
+    pub fn set_vrr(&mut self, on: bool) -> bool {
+        let Some(prop) = self.vrr_prop else {
+            return false;
+        };
+        match self.card.set_property(self.conn.handle(), prop, on as u64) {
+            Ok(()) => {
+                self.vrr_on = on;
+                tracing::info!(output = %self.name, enabled = on, "adaptive sync toggled");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(output = %self.name, error = %e, "VRR_ENABLED set failed");
+                false
+            }
+        }
     }
 }
 
@@ -147,6 +171,21 @@ pub fn apply_outops(state: &mut super::eventloop::CompState) {
                             out.last_fb = None;
                         }
                     }
+                }
+            }
+            // VRR toggle — a failed property set reconciles the
+            // layout flag back to hardware truth, same contract
+            // as a failed re-modeset.
+            OutOp::AdaptiveSync { name, on } => {
+                let Some(out) = state.outputs.iter_mut().find(|o| o.name == name) else {
+                    continue;
+                };
+                if !out.set_vrr(on) {
+                    if let Some(lo) = state.comp.layout.outputs.get_mut(&name) {
+                        lo.vrr = out.vrr_on;
+                    }
+                    resync = true;
+                    tracing::warn!(output = %name, "adaptive-sync set failed — layout reverted");
                 }
             }
         }

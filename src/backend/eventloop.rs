@@ -60,6 +60,10 @@ pub struct CompState {
     /// Set by the inotify source when bindings.conf changed —
     /// the next frame tick reloads and re-applies the config.
     pub cfg_dirty: bool,
+    /// Last primary connector applied from the session hint file
+    /// ($XDG_RUNTIME_DIR/ragnar/xwayland-primary) — change
+    /// detection for the slow poll in `primary_hint`.
+    pub primary_hint: Option<String>,
 }
 
 /// Build the loop with its sources attached. Returning the
@@ -179,7 +183,29 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             }
             // quit binding asked for a clean exit — leave the
             // loop through the normal path (drops, logs).
-            if state.comp.quit {
+            // Session-leader watch — a -S command that exited means
+            // the session is over (labwc convention). Reaping also
+            // keeps zombies out of the process table.
+            let mut leader_exited = false;
+            state
+                .comp
+                .session_leaders
+                .retain_mut(|child| match child.try_wait() {
+                    Ok(Some(status)) => {
+                        tracing::info!(?status, "session leader exited — ending compositor");
+                        leader_exited = true;
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                });
+            if leader_exited {
+                state.comp.quit = true;
+            }
+            if state.comp.quit || crate::sigterm::requested() {
+                if !state.comp.quit {
+                    tracing::info!("session teardown signal — exiting through the quit path");
+                }
                 state.running = false;
             }
             // Compositor→X requests (focus mirror, move push-back,
@@ -198,6 +224,10 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
                 state.hotplug = false;
                 super::hotplug::rescan(state);
             }
+            // Session primary hint — ragnar-display-svc publishes
+            // the user's primary connector through a runtime-dir
+            // file; the slow poll follows changes live.
+            super::primary_hint::poll(state);
             // Config reload — bindings.conf changed under us
             // (settings UI, hand edit). Reload the whole file:
             // policies re-apply onto the live layout, bindings
@@ -212,6 +242,19 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // Validated output-configuration ops (re-modeset,
             // viewport move, CRTC blank) reach the hardware here.
             super::outcfg::apply_outops(state);
+            // Committed security-context sockets join the accept
+            // set; pending sandboxed clients are inserted here.
+            super::secctx::drain(&mut state.comp);
+            // DRM lease submits/revokes run their ioctls here —
+            // grant marks the output leased (no more presents),
+            // revoke re-arms the modeset path.
+            super::lease::drain(state);
+            // D-Bus settings ops apply + the published snapshot
+            // refreshes — Ragnar Settings' channel into layout.
+            crate::compositor::settings::drain(&mut state.comp);
+            // Spatial camera — held nav keys integrate into
+            // eye/yaw/pitch once per tick; movement damages.
+            state.comp.spatial_tick();
             // Damage-driven frames: composite only when the scene
             // changed — a fixed-cadence full-CPU composite would
             // starve input dispatch (libinput "event processing
@@ -220,6 +263,25 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // frames — the master/EACCES retry lives inside frame().
             // Disabled/powered-off outputs don't count: they are
             // blanked once, then must not keep the loop compositing.
+            // Kernel flip completions landed since the last
+            // tick. Every output's card fd is a dup of the
+            // seat's single open, so all flips queue on one
+            // shared event stream — drain what each fd sees,
+            // then route by CRTC. Matching `pf.crtc` against
+            // the draining output would let whichever drains
+            // first eat the others' completions (the DP-3
+            // freeze: its pending flag never cleared).
+            let mut flips = Vec::new();
+            for out in state.outputs.iter_mut() {
+                flips.extend(out.take_flip_events());
+            }
+            for crtc in flips {
+                if let Some(out) = state.outputs.iter_mut().find(|o| o.crtc == crtc) {
+                    out.flip_pending = None;
+                    out.frame_present(&mut state.comp, &mut state.input);
+                    out.settle(&mut state.comp, &mut state.input);
+                }
+            }
             let sweep_start = std::time::Instant::now();
             let needs_modeset = state.outputs.iter().any(|o| {
                 !o.presented()

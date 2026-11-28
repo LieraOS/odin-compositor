@@ -11,11 +11,14 @@ mod backend;
 mod compositor;
 mod config;
 mod cursor;
+mod dbus;
 mod input_conf;
 mod log;
 mod renderer;
+mod scanout;
 mod session;
 mod session_env;
+mod sigterm;
 mod spawn;
 mod wm;
 mod xcursor;
@@ -27,6 +30,12 @@ use tracing::{info, warn};
 fn main() {
     // Logging first — every path must log, including nested mode.
     let log_path = log::init();
+    // Signal-driven session teardown exits through the normal
+    // quit path — installed before anything spawns so no child
+    // inherits a handler it doesn't own. (Children get SIG_DFL
+    // back across exec because the handler is a process property,
+    // and odin spawns nothing before this line anyway.)
+    sigterm::install();
     info!(log = %log_path.display(), "odin starting");
     // On a real VT stderr goes nowhere — every fatal error must
     // land in the persistent log, never die silently.
@@ -163,6 +172,12 @@ fn run() -> Result<()> {
     let (mut comp, listening) = compositor::CompState::new()?;
     info!("init: compositor server ok");
 
+    // D-Bus settings service — the Ragnar Settings channel.
+    // Unavailable bus or a taken name (nested test instance)
+    // just runs without it; policy/spatial ops queue into the
+    // frame tick.
+    comp.settings_bus = dbus::spawn();
+
     // GPU modifier probe BEFORE Xwayland spawns — the dmabuf
     // global must advertise the real sampled-modifier list at
     // first bind, or XWayland's DRI3 path falls back to
@@ -188,6 +203,7 @@ fn run() -> Result<()> {
         .map(|(p, fd)| {
             comp.x_display = Some(p.display);
             comp.xwl_client = Some(p.client.clone());
+            comp.client_names.insert(p.client.id(), "Xwayland".into());
             (xwm::XwmState::Pending(p), fd)
         });
 
@@ -212,7 +228,10 @@ fn run() -> Result<()> {
         }
         v
     };
-    spawn::run_autostart(&session_cmd, comp.x_display);
+    // Session commands become the session leader — their exit
+    // ends the compositor (the wlroots/labwc -S convention the
+    // ragnar wrapper relies on for logout).
+    comp.session_leaders = spawn::run_autostart(&session_cmd, comp.x_display);
 
     // The pointer may roam the union of all output rects — the
     // layout's bounding box, not a single monitor. The layout
@@ -245,12 +264,70 @@ fn run() -> Result<()> {
             .unwrap_or((0, 0));
         info!("init: output {}...", c.name);
         match backend::render::Output::new(&mut session, &c.card, &c.name, pos, &mut used_crtcs) {
-            Ok(o) => outputs.push(o),
+            Ok(mut o) => {
+                // The capture bridge — the output publishes its
+                // scanout BO maps here once direct scanout is
+                // live, screencopy reads them on copy.
+                o.scanout_share = Some(comp.scanout_share.clone());
+                // The probed VRR_ENABLED handle is the adaptive-
+                // sync capability — mirror it into the layout so
+                // output-management validation and head state
+                // advertise truth, never hopeful defaults.
+                if let Some(lo) = comp.layout.outputs.get_mut(&c.name) {
+                    lo.vrr_capable = o.vrr_prop.is_some();
+                    lo.vrr = o.vrr_on;
+                }
+                outputs.push(o);
+            }
             Err(err) => warn!(conn = c.name, ?err, "output init failed — skipping"),
         }
     }
     if outputs.is_empty() {
         warn!("no connected output — running headless");
+    }
+    // wp_drm_lease_v1 — one device global per DRM node the
+    // outputs sit on (grouped by st_rdev of the card fd, so a
+    // multi-GPU box advertises its cards honestly). VR clients
+    // enumerate our connectors and can lease them away.
+    {
+        use std::os::fd::AsFd;
+        let mut groups: std::collections::BTreeMap<u64, Vec<usize>> = Default::default();
+        for (i, o) in outputs.iter().enumerate() {
+            let rdev = rustix::fs::fstat(o.card.as_fd())
+                .map(|s| s.st_rdev)
+                .unwrap_or(0);
+            groups.entry(rdev).or_default().push(i);
+        }
+        for outs in groups.values() {
+            let Some(first) = outs.first().and_then(|i| outputs.get(*i)) else {
+                continue;
+            };
+            let Ok(fd) = rustix::io::dup(first.card.as_fd()) else {
+                continue;
+            };
+            let conns: Vec<compositor::drm_lease::LeaseConn> = outs
+                .iter()
+                .filter_map(|i| outputs.get(*i))
+                .map(|o| {
+                    let raw = u32::from(o.conn.handle());
+                    let desc = comp
+                        .layout
+                        .outputs
+                        .get(&o.name)
+                        .map(|l| format!("{} {}", l.edid.make, l.edid.model))
+                        .unwrap_or_else(|| o.name.clone());
+                    compositor::drm_lease::LeaseConn {
+                        name: o.name.clone(),
+                        desc,
+                        raw_id: raw,
+                    }
+                })
+                .collect();
+            compositor::drm_lease::register(
+                &mut comp,
+                compositor::drm_lease::LeaseDev { fd, conns },
+            );
+        }
     }
     // Canonical syncobj device fd — the render node paired with
     // the first working card. Timeline imports mint their
@@ -287,6 +364,7 @@ fn run() -> Result<()> {
         hotplug: false,
         cfg_inot: None,
         cfg_dirty: false,
+        primary_hint: None,
     };
     info!("init: eventloop build...");
     let (mut event_loop, _signal) = backend::eventloop::build(&mut state)?;

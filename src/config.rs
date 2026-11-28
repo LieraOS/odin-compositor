@@ -217,32 +217,29 @@ pub fn load() -> Config {
         if let Some(name) = line.strip_prefix("policy.") {
             if let Some((_, v)) = name.split_once('=') {
                 let name = name.trim().to_string();
-                let pol = match v.trim() {
-                    "tiling" => crate::wm::LayoutPolicy::Tiling,
-                    "floating" => crate::wm::LayoutPolicy::Floating,
-                    other => {
-                        warn!(line = n + 1, value = other, "unknown layout policy");
+                match crate::wm::LayoutPolicy::from_str(v.trim()) {
+                    Some(pol) => {
+                        cfg.out_policy.insert(name, pol);
                         continue;
                     }
-                };
-                cfg.out_policy.insert(name, pol);
-                continue;
+                    None => {
+                        warn!(line = n + 1, value = v.trim(), "unknown layout policy");
+                        continue;
+                    }
+                }
             }
         }
         // `policy = tiling|floating` — all-monitors shorthand;
         // per-output policy.<name> lines override it.
         if let Some(rest) = line.strip_prefix("policy") {
             if let Some((_, v)) = rest.split_once('=') {
-                let pol = match v.trim() {
-                    "tiling" => crate::wm::LayoutPolicy::Tiling,
-                    "floating" => crate::wm::LayoutPolicy::Floating,
-                    other => {
-                        warn!(line = n + 1, value = other, "unknown layout policy");
-                        continue;
+                match crate::wm::LayoutPolicy::from_str(v.trim()) {
+                    Some(pol) => {
+                        cfg.default_policy = Some(pol);
+                        info!(policy = ?pol, "default layout policy configured");
                     }
-                };
-                cfg.default_policy = Some(pol);
-                info!(policy = ?pol, "default layout policy configured");
+                    None => warn!(line = n + 1, value = v.trim(), "unknown layout policy"),
+                }
                 continue;
             }
         }

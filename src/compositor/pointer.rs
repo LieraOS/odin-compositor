@@ -57,6 +57,9 @@ impl CompState {
                 for p in self.pointers.clone() {
                     if self.client_matches(new, p.client()) {
                         p.enter(serial, new, *lx, *ly);
+                        if let Some(c) = p.client() {
+                            self.last_enter_serial.insert(c.id(), serial);
+                        }
                         if p.version() >= 5 {
                             p.frame();
                         }
@@ -64,15 +67,19 @@ impl CompState {
                 }
             }
             self.focus = top.map(|(s, _, _)| s);
-            // The previous surface's cursor is void on a focus
-            // change — the entered client re-arms its own via
-            // set_cursor/set_shape right after `enter`. Without
-            // this the last shape (resize grip, dnd feedback)
-            // stayed stuck over surfaces that never set one —
-            // including the desktop itself.
-            if self.cursor_surf.is_some() || self.cursor_img.is_some() {
-                self.cursor_surf = None;
-                self.cursor_img = None;
+            // Cursor ownership across a focus change — the
+            // wlroots/labwc model: the last armed image STAYS
+            // until the entered client re-arms via
+            // set_cursor/set_shape on `enter`. Every toolkit does
+            // re-arm, so the image converges within a frame; but
+            // XWayland only forwards X-side cursor CHANGES — a
+            // hard clear here left a window where nobody owned
+            // the cursor and the fallback glyph stuck (the "X"
+            // cursor over X11 windows). Only the compositor's own
+            // SSD chrome shape is cleared: chrome hover ends at
+            // the surface boundary by definition.
+            if self.ssd_cursor.is_some() {
+                self.ssd_cursor = None;
                 self.cursor_gen += 1;
                 let (px, py) = (x as i32, y as i32);
                 self.damage.push((px - 64, py - 64, 128, 128));
@@ -125,6 +132,11 @@ impl CompState {
         if self.grab_motion(x, y) {
             return;
         }
+        // A spatial orbit grab swallows motion like a window
+        // grab — deltas steer the camera, no client sees them.
+        if self.spatial_orbit_motion(dx, dy) {
+            return;
+        }
         // Defer the client dispatch — flush_motion folds every
         // raw event of this frame into a single motion.
         self.motion_pending = true;
@@ -170,6 +182,11 @@ impl CompState {
                 }
             }
         }
+        // Compositor-chrome hover feedback last so it wins the
+        // frame — a grab keeps the shape it was armed with.
+        if self.grab.is_none() {
+            self.ssd_hover_cursor(x, y);
+        }
     }
     pub fn ptr_button(&mut self, button: u32, pressed: bool) {
         self.last_input = std::time::Instant::now();
@@ -193,6 +210,11 @@ impl CompState {
             return;
         }
         if !pressed {
+            // The release ending a spatial orbit is swallowed —
+            // its press never reached a client either.
+            if self.spatial_orbit_release(button) {
+                return;
+            }
             if self.grab.is_some() {
                 // Sends the resize's final non-Resizing configure.
                 self.grab_end();
@@ -226,6 +248,12 @@ impl CompState {
             // click belongs to the compositor's frame, never to
             // the client surface inside it.
             if self.ssd_button(x, y) {
+                return;
+            }
+            // Empty scene space claims the left button for the
+            // camera orbit — billboard clicks fall through to
+            // the normal window path untouched.
+            if self.spatial_orbit_press(button, x, y) {
                 return;
             }
             if let Some((surf, lx, ly)) = self.hit_window(x, y) {
@@ -315,6 +343,13 @@ impl CompState {
         // the position the pointer had when they fired.
         self.flush_motion();
         self.dirty = true;
+        // Scroll over empty scene space flies the camera —
+        // vertical dollies the view axis, horizontal strafes.
+        // Over a billboard or layer the event stays with the
+        // client, so window scrolling behaves exactly as in 2D.
+        if self.spatial_nav_scroll(axis, value) {
+            return;
+        }
         let Some(surf) = self.focus.clone() else {
             return;
         };

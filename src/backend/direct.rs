@@ -140,8 +140,10 @@ impl Output {
             // composite must repaint in full.
             if self.direct_buf.is_some() {
                 self.direct_buf = None;
+                super::scanout_share::note_direct(self);
                 self.damage_seq += 1;
                 self.pending_damage.push_back((self.damage_seq, None));
+                tracing::info!(output = %self.name, "client direct scanout: left — composite resumes");
             }
             return false;
         };
@@ -191,15 +193,18 @@ impl Output {
         // irrelevant to the direct path but must still drain.
         let _ = comp.present_damage();
         self.pending_damage.clear();
-        if !self.flip_or_modeset(fb, comp) {
+        if !self.flip_or_modeset(fb, comp, "direct", comp.tearing_active()) {
             // Flip rejected — the modifier/layout is not
             // scannable. Compositing still renders correctly,
             // so mark the path dead and fall through.
             self.direct_dead = true;
             self.direct_buf = None;
+            super::scanout_share::note_direct(self);
             return false;
         }
         self.direct_buf = Some(buf_id.clone());
+        super::scanout_share::note_direct(self);
+        tracing::info!(output = %self.name, "client direct scanout: fullscreen surface owns the CRTC");
         comp.frame_done(&self.name);
         true
     }
@@ -294,5 +299,6 @@ impl Output {
             let _ = self.card.close_buffer(e.gem);
         }
         self.direct_buf = None;
+        super::scanout_share::note_direct(self);
     }
 }

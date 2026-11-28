@@ -121,31 +121,47 @@ impl CompState {
         self.layers.iter().position(|l| l.surf.id() == surf.id())
     }
 
-    /// The output a layer anchors to — its bound wl_output maps
-    /// to our single advertised output today; absent → primary.
+    /// The connector a layer is bound to — the wl_output resource
+    /// the client passed to get_layer_surface carries the name as
+    /// udata; an absent binding means the compositor picks, which
+    /// is the primary output per protocol.
+    fn layer_out_name(&self, i: usize) -> String {
+        self.layers[i]
+            .output
+            .as_ref()
+            .and_then(|o| o.data::<String>())
+            .filter(|n| self.layout.outputs.contains_key(n.as_str()))
+            .cloned()
+            .unwrap_or_else(|| self.primary_name())
+    }
+
+    /// The output a layer anchors to — resolves its bound
+    /// wl_output to that connector's rect so panels, wallpapers
+    /// and icon layers land on the monitor the client chose.
+    /// Absent or stale bindings fall back to the primary rect.
     fn layer_output_rect(&self, i: usize) -> (i32, i32, u32, u32) {
-        // wl_output binding isn't per-physical-output yet — every
-        // layer resolves to the primary rect for now.
-        let _ = i;
-        self.layout.primary_rect()
+        let name = self.layer_out_name(i);
+        self.layout
+            .outputs
+            .get(&name)
+            .map(|o| (o.x, o.y, o.mode.0, o.mode.1))
+            .unwrap_or_else(|| self.layout.primary_rect())
     }
 
     /// Usable rect of one output after the exclusive zones of the
     /// layers anchored to it — tiling and the float cascade live
-    /// inside it so windows never slide under a panel. Layer
-    //  surfaces resolve to the primary output today, so only the
-    //  primary's rect shrinks; other outputs return their full
-    //  mode rect.
+    /// inside it so windows never slide under a panel. Only
+    /// layers bound to this output eat into it.
     pub(crate) fn usable_rect_of(&self, name: &str) -> (i32, i32, u32, u32) {
         let Some(out) = self.layout.outputs.get(name) else {
             return self.layout.primary_rect();
         };
         let (mut x, mut y, mut w, mut h) = (out.x, out.y, out.mode.0, out.mode.1);
-        if !out.primary {
-            return (x, y, w, h);
-        }
-        for l in &self.layers {
+        for (i, l) in self.layers.iter().enumerate() {
             if !l.configured || l.exclusive <= 0 {
+                continue;
+            }
+            if self.layer_out_name(i) != name {
                 continue;
             }
             let (lx, ly, lw, lh) = l.rect;
@@ -175,16 +191,21 @@ impl CompState {
         (x, y, w, h)
     }
 
-    /// Usable rect of the primary output — the float cascade and
-    /// other primary-anchored callers keep this spelling.
-    pub(crate) fn usable_rect(&self) -> (i32, i32, u32, u32) {
-        let name = self
-            .layout
+    /// Connector name of the primary output — empty when the
+    /// layout has not advertised one yet.
+    fn primary_name(&self) -> String {
+        self.layout
             .outputs
             .values()
             .find(|o| o.primary)
             .map(|o| o.name.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Usable rect of the primary output — the float cascade and
+    /// other primary-anchored callers keep this spelling.
+    pub(crate) fn usable_rect(&self) -> (i32, i32, u32, u32) {
+        let name = self.primary_name();
         self.usable_rect_of(&name)
     }
 
@@ -192,10 +213,12 @@ impl CompState {
     /// inside its usable span — zones of EARLIER mapped layers
     /// already shrink the span, so later panels stack correctly.
     fn place_layer(&mut self, i: usize) {
-        // Usable span before THIS layer's own zone.
+        // Usable span before THIS layer's own zone — on the
+        // output the layer is bound to, not always primary.
         let saved = self.layers[i].exclusive;
         self.layers[i].exclusive = 0;
-        let (rx, ry, rw, rh) = self.usable_rect();
+        let out_name = self.layer_out_name(i);
+        let (rx, ry, rw, rh) = self.usable_rect_of(&out_name);
         self.layers[i].exclusive = saved;
 
         let l = &self.layers[i];

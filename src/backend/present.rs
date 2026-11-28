@@ -30,7 +30,18 @@ impl Output {
         comp: &mut crate::compositor::CompState,
         input: &mut input::Libinput,
         scan_fb: Option<drm::control::framebuffer::Handle>,
-    ) {
+        seq: u64,
+        who: &'static str,
+    ) -> bool {
+        // Returns `false` only for a transient denial the caller
+        // should re-offer next tick (EBUSY — a pending flip owns
+        // the CRTC until vblank). A denied frame that silently
+        // vanishes leaves its wl_surface.frame callbacks
+        // unanswered: clients pacing on `done` stall until some
+        // unrelated damage arrives — the observed "terminal
+        // frozen until a click elsewhere". Everything else
+        // (presented, superseded by the seq guard, structural
+        // failure) counts as settled — true.
         let (w, h) = self.mode.size();
         let (w, h) = (w as u32, h as u32);
         let px = unsafe { std::slice::from_raw_parts(px_ptr, (w * h * 4) as usize) };
@@ -71,13 +82,29 @@ impl Output {
                 }
             });
         }
+        // Monotonicity guard — with a pipelined backend two
+        // callers can offer presents in one pass: `frame_present`
+        // (staged) and `settle` (freshly retired). Whichever page
+        // -flip loses the EBUSY race drops its frame; if the
+        // OLDER offer wins, the screen visibly regresses. Bound
+        // every offer by its damage sequence and refuse anything
+        // not strictly newer than what the CRTC already shows.
+        // MAX bounds come from always-whole-frame backends —
+        // they carry no ordering info and always present.
+        if self.crtc_set && seq != u64::MAX && seq <= self.presented_seq {
+            return true;
+        }
         if let Some(fb) = scan_fb {
             // Zero-copy present — the retired readback IS the
             // framebuffer. Flip to it; no CPU touch at all.
-            if self.flip_or_modeset(fb, comp) {
+            // Composite presents stay vblank-synced — async
+            // tearing belongs to the direct-scanout path.
+            if self.flip_or_modeset(fb, comp, who, false) {
+                self.presented_seq = seq;
                 comp.frame_done(&self.name);
+                return true;
             }
-            return;
+            return false;
         }
         if self.dumb.is_none() {
             tracing::info!("drm: create_dumb_buffer...");
@@ -89,7 +116,7 @@ impl Output {
                     Ok(b) => b,
                     Err(err) => {
                         tracing::warn!(?err, "dumb buffer create failed");
-                        return;
+                        return true;
                     }
                 };
             tracing::info!("drm: dumb buffer ok");
@@ -99,7 +126,7 @@ impl Output {
                 Ok(f) => f,
                 Err(err) => {
                     tracing::warn!(?err, "add_framebuffer failed");
-                    return;
+                    return true;
                 }
             };
             tracing::info!("drm: framebuffer ok");
@@ -118,7 +145,7 @@ impl Output {
                 }
                 Err(err) => {
                     tracing::warn!(?err, "dumb buffer map failed");
-                    return;
+                    return true;
                 }
             }
             self.dumb = Some(db);
@@ -195,9 +222,10 @@ impl Output {
             }
             None => fb_rects.push(drm::control::ClipRect::new(0, 0, w as u16, h as u16)),
         }
-        if !self.flip_or_modeset(fb, comp) {
-            return; // modeset denied — nothing presented
+        if !self.flip_or_modeset(fb, comp, who, false) {
+            return false; // modeset denied — nothing presented
         }
+        self.presented_seq = seq;
         // Dirtyfb push after the scanout is pointing at this fb —
         // tells host-backed drivers (virtio) which rects changed.
         let t_dirty = std::time::Instant::now();
@@ -210,6 +238,7 @@ impl Output {
         // Clients' frame callbacks fire on the present — the same
         // pacing semantics as the nested backend.
         comp.frame_done(&self.name);
+        true
     }
 
     /// Modeset-or-flip shared by the dumb-copy and direct-scanout
@@ -222,6 +251,8 @@ impl Output {
         &mut self,
         fb: drm::control::framebuffer::Handle,
         comp: &mut crate::compositor::CompState,
+        who: &'static str,
+        async_hint: bool,
     ) -> bool {
         let t_flip = std::time::Instant::now();
         if !self.crtc_set {
@@ -275,50 +306,113 @@ impl Output {
             // A modeset lands the fb on the CRTC immediately —
             // same protection as a pending flip.
             self.flipped_parity = self.scan_fbs.iter().position(|&f| f == fb);
+            super::scanout_share::note_scanned(self);
             self.master_denials = 0;
             tracing::info!("udev output: mode set, first frame presented");
         } else if self.last_fb != Some(fb) {
+            // One pending flip per CRTC — the kernel reports
+            // completion through the PageFlip event drained on
+            // the frame tick. Skipping while one is in flight is
+            // what keeps the offer retry path honest instead of
+            // spraying the EBUSY ioctls this used to log; the
+            // watchdog unsticks a driver that ate the event.
+            if let Some(since) = self.flip_pending {
+                if since.elapsed().as_millis() < 500 {
+                    return false;
+                }
+                self.flip_pending = None;
+                tracing::warn!(
+                    output = %self.name,
+                    "page_flip event never arrived — retrying anyway"
+                );
+            }
             // The scanout fb actually changed — flip to it. With
             // the single-front-buffer design this branch never
             // runs after the modeset: every later frame lands in
             // the same BO and the dirtyfb above is the only push
             // virtio needs. A flip on the unchanged fb is a
             // wasted host round-trip (~27 ms on virtio-gpu).
-            // wp_tearing_control_v1 — a committed async hint
-            // requests ASYNC_PAGE_FLIP (no vblank wait). Drivers
-            // without async-flip support reject it; fall back to
-            // the normal flip rather than dropping the frame.
-            let flags = if comp.tearing_active() {
-                drm::control::PageFlipFlags::ASYNC
-            } else {
-                drm::control::PageFlipFlags::empty()
-            };
-            let flipped = self.card.page_flip(self.crtc, fb, flags, None).is_ok()
-                || (flags == drm::control::PageFlipFlags::ASYNC
+            // wp_tearing_control_v1 — ASYNC flips belong to the
+            // DIRECT-scanout path only (the surface that asked
+            // for tearing); the composited output always presents
+            // at vblank. A tearing hint from any single client
+            // used to switch EVERY output's composite flips to
+            // ASYNC — immediate mid-scan flips at tick rate,
+            // visible as the region flicker around updating
+            // windows. Drivers without async support reject it;
+            // fall back to the normal flip rather than dropping
+            // the frame.
+            // EVENT always rides along — the completion clears
+            // `flip_pending` and immediately re-offers the
+            // newest queued frame.
+            let flags = drm::control::PageFlipFlags::EVENT
+                | if async_hint {
+                    drm::control::PageFlipFlags::ASYNC
+                } else {
+                    drm::control::PageFlipFlags::empty()
+                };
+            let first = self.card.page_flip(self.crtc, fb, flags, None);
+            let flipped = first.is_ok()
+                || (flags.contains(drm::control::PageFlipFlags::ASYNC)
                     && self
                         .card
-                        .page_flip(self.crtc, fb, drm::control::PageFlipFlags::empty(), None)
+                        .page_flip(self.crtc, fb, drm::control::PageFlipFlags::EVENT, None)
                         .is_ok());
             if !flipped {
                 // EINVAL on a client-imported fb means the driver
                 // cannot scan out that layout — the caller marks
                 // client direct-scanout dead and composites
-                // instead. Never claim a fb the CRTC rejected.
+                // instead. EBUSY means a legacy-KMS flip is still
+                // pending — transient pacing, not a dead CRTC.
+                // Never claim a fb the CRTC rejected.
+                self.flip_denials += 1;
+                if self.flip_denials % 60 == 1 || self.flip_denials <= 3 {
+                    tracing::warn!(
+                        output = %self.name,
+                        denials = self.flip_denials,
+                        who,
+                        errno = ?first.err().and_then(|e| e.raw_os_error()),
+                        "page_flip denied — output keeps showing the previous fb"
+                    );
+                }
                 comp.stat_flip_ms = comp
                     .stat_flip_ms
                     .max(t_flip.elapsed().as_secs_f64() * 1000.0);
                 return false;
             }
+            self.flip_denials = 0;
             self.last_fb = Some(fb);
+            self.flip_pending = Some(std::time::Instant::now());
             // The flip is in flight — its parity is untouchable
             // until a newer flip lands. Maps to None on the
             // legacy dumb fb, which needs no protection.
             self.flipped_parity = self.scan_fbs.iter().position(|&f| f == fb);
+            super::scanout_share::note_scanned(self);
         }
         comp.stat_flip_ms = comp
             .stat_flip_ms
             .max(t_flip.elapsed().as_secs_f64() * 1000.0);
         true
+    }
+
+    /// Drain kernel PageFlip completions visible on this output's
+    /// card fd — returns every CRTC that completed, NOT filtered
+    /// to this output. The card fds are all dups of the seat's
+    /// single open, so flips from every output queue on the one
+    /// shared event stream: whichever fd reads first must route
+    /// by CRTC, or the other outputs' completions get eaten —
+    /// the observed "second monitor never finishes a flip".
+    pub fn take_flip_events(&mut self) -> Vec<drm::control::crtc::Handle> {
+        let mut done = Vec::new();
+        let Ok(events) = self.card.receive_events() else {
+            return done;
+        };
+        for e in events {
+            if let drm::control::Event::PageFlip(pf) = e {
+                done.push(pf.crtc);
+            }
+        }
+        done
     }
 
     /// Present the in-flight frame once its fence retires —
@@ -385,6 +479,28 @@ impl Output {
             .backend
             .last_retired()
             .and_then(|i| self.scan_fbs.get(i).copied());
-        self.present(px_ptr, clip.as_deref(), comp, input, fb);
+        // A denial needs the offer protected, not dropped: the
+        // gated parity holds pixels the CRTC will scan on its
+        // retry, and an untracked offer would leave it open to
+        // the next render pass (the mid-draw overwrite that
+        // flickered). Stashing it as the staged frame blocks its
+        // parity in `frame()` and retries on the next completion
+        // event — transiently, only while the gate holds.
+        if !self.present(
+            px_ptr,
+            clip.as_deref(),
+            comp,
+            input,
+            fb,
+            presentable,
+            "settle",
+        ) {
+            self.staged = Some(super::render::StagedPresent {
+                px_ptr,
+                clip,
+                fb,
+                seq: presentable,
+            });
+        }
     }
 }

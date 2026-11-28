@@ -36,9 +36,12 @@ pub(crate) const BTN: i32 = 16;
 pub(crate) enum SsdZone {
     Title,
     Close,
+    Top,
     Bottom,
     Left,
     Right,
+    TopLeft,
+    TopRight,
     BottomLeft,
     BottomRight,
 }
@@ -48,12 +51,43 @@ impl SsdZone {
     pub(crate) fn edge(&self) -> xdg_toplevel::ResizeEdge {
         use xdg_toplevel::ResizeEdge as E;
         match self {
+            Self::Top => E::Top,
             Self::Bottom => E::Bottom,
             Self::Left => E::Left,
             Self::Right => E::Right,
+            Self::TopLeft => E::TopLeft,
+            Self::TopRight => E::TopRight,
             Self::BottomLeft => E::BottomLeft,
             Self::BottomRight => E::BottomRight,
             _ => E::None,
+        }
+    }
+
+    /// Xcursor theme names for the hover feedback, most
+    /// preferred first — themes disagree on naming, same
+    /// fallback chain shape_names uses in cursor_shape.rs.
+    pub(crate) fn cursor_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::Title => &["default", "left_ptr"],
+            Self::Close => &["pointer", "hand2", "hand1"],
+            Self::Top => &["n-resize", "top_side"],
+            Self::Bottom => &["s-resize", "bottom_side"],
+            Self::Left => &["w-resize", "left_side"],
+            Self::Right => &["e-resize", "right_side"],
+            Self::TopLeft => &["nw-resize", "top_left_corner"],
+            Self::TopRight => &["ne-resize", "top_right_corner"],
+            Self::BottomLeft => &["sw-resize", "bottom_left_corner"],
+            Self::BottomRight => &["se-resize", "bottom_right_corner"],
+        }
+    }
+
+    /// The cursor while a grab of this zone is held — drags
+    /// keep the shape they started with since the pointer may
+    /// leave the zone mid-drag.
+    pub(crate) fn grab_cursor_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::Title => &["move", "dnd-move", "fleur"],
+            _ => self.cursor_names(),
         }
     }
 }
@@ -112,6 +146,13 @@ impl CompState {
     /// topmost first, same stacking order the scene draws.
     /// Returns the surface plus the frame zone, or `None` when
     /// the point is over client content or nothing framed.
+    ///
+    /// The pick area is the decorated extent grown by GRIP on
+    /// every side — an invisible band outside the drawn frame
+    /// that makes the 1px border actually grabbable, the same
+    /// way CSD clients put their grips in the shadow margin.
+    /// Overlapping windows below lose the band through the
+    /// caller's over-frame gate: visible content always wins.
     pub(crate) fn ssd_pick(&self, x: f64, y: f64) -> Option<(WlSurface, SsdZone)> {
         for surf in self.order.iter().rev() {
             let Some(sd) = surf.data::<SurfaceData>() else {
@@ -125,7 +166,9 @@ impl CompState {
             }
             let (dx, dy, dw, dh) = self.ssd_rect(sd);
             let (px, py) = (x as i32, y as i32);
-            if px < dx || px >= dx + dw || py < dy || py >= dy + dh {
+            // The invisible grip band extends GRIP px outward on
+            // every edge — the drawn frame alone is too thin.
+            if px < dx - GRIP || px >= dx + dw + GRIP || py < dy - GRIP || py >= dy + dh + GRIP {
                 continue;
             }
             // Inside the decorated extent — the content itself
@@ -136,26 +179,32 @@ impl CompState {
             if in_content {
                 continue; // the client's own area — not our frame
             }
-            // Titlebar band — the button wins over the plain
-            // title grip.
+            // The titlebar band counts as title/button only
+            // inside the drawn extent; past its sides it's a
+            // corner resize like any other outer band point.
             let (bx, by, bw, bh) = Self::ssd_btn((dx, dy, dw, dh));
             if px >= bx && px < bx + bw && py >= by && py < by + bh {
                 return Some((surf.clone(), SsdZone::Close));
             }
-            if py < cy {
+            if py >= dy && py < cy && px >= dx && px < dx + dw {
                 return Some((surf.clone(), SsdZone::Title));
             }
-            // Side borders run the content's full height; the
-            // bottom strip's outer GRIP pixels count as corners
-            // so diagonal resizes are as easy as edge drags.
+            // Resize territory — corners first so diagonal
+            // drags are as easy as edge drags. The outer band
+            // takes part in every test: a point GRIP px past an
+            // edge counts as on that edge.
             let left = px < cx;
             let right = px >= cx + cw;
-            let near_bottom = py >= cy + ch - GRIP;
-            let zone = match (left, right, near_bottom) {
-                (true, _, true) => SsdZone::BottomLeft,
-                (_, true, true) => SsdZone::BottomRight,
-                (true, _, _) => SsdZone::Left,
-                (_, true, _) => SsdZone::Right,
+            let top = py < cy;
+            let bottom = py >= cy + ch - GRIP;
+            let zone = match (left, right, top, bottom) {
+                (true, _, true, _) => SsdZone::TopLeft,
+                (_, true, true, _) => SsdZone::TopRight,
+                (true, _, _, true) => SsdZone::BottomLeft,
+                (_, true, _, true) => SsdZone::BottomRight,
+                (true, _, _, _) => SsdZone::Left,
+                (_, true, _, _) => SsdZone::Right,
+                (_, _, true, _) => SsdZone::Top,
                 _ => SsdZone::Bottom,
             };
             return Some((surf.clone(), zone));
@@ -173,8 +222,13 @@ impl CompState {
     /// override-redirects, layers, IME popups — keep their
     /// clicks: when the topmost hit isn't frame territory the
     /// dispatch defers to the normal client path.
-    pub(crate) fn ssd_button(&mut self, x: f64, y: f64) -> bool {
-        let over_chrome = match self.hit(x, y) {
+    /// Whether the topmost thing under the point is frame
+    /// territory — surfaces drawn above every frame (popups,
+    /// X11 override-redirects, layers, IME popups) keep their
+    /// clicks and their cursors. Shared by the button path and
+    /// the hover feedback so both gate identically.
+    fn over_frame(&self, x: f64, y: f64) -> bool {
+        match self.hit(x, y) {
             None => true,
             Some((s, _, _)) => {
                 !(self.popups.iter().any(|p| p.surf.id() == s.id())
@@ -182,8 +236,11 @@ impl CompState {
                     || self.layer_index(&s).is_some()
                     || self.im_popups.iter().any(|p| p.surf.id() == s.id()))
             }
-        };
-        if !over_chrome {
+        }
+    }
+
+    pub(crate) fn ssd_button(&mut self, x: f64, y: f64) -> bool {
+        if !self.over_frame(x, y) {
             return false;
         }
         let Some((surf, zone)) = self.ssd_pick(x, y) else {
@@ -234,7 +291,74 @@ impl CompState {
                 });
             }
         }
+        // The drag keeps the shape it started with — hover
+        // feedback is suspended while a grab owns the pointer.
+        if !matches!(zone, SsdZone::Close) {
+            self.set_cursor_named(zone.grab_cursor_names());
+        }
         true
+    }
+
+    /// Hover feedback for compositor chrome — runs once per
+    /// frame from flush_motion so the pointer signals
+    /// resizability over grips instead of staying the client
+    /// arrow. Compositor-owned: ssd_cursor tracks the applied
+    /// name so unchanged zones stay a no-op (no cursor_gen bump,
+    /// no hwcursor re-upload per frame) and leaving the frame
+    /// revokes the image without stomping a client-set shape.
+    pub(crate) fn ssd_hover_cursor(&mut self, x: f64, y: f64) {
+        let names = if self.over_frame(x, y) {
+            self.ssd_pick(x, y).map(|(_, z)| z.cursor_names())
+        } else {
+            None
+        };
+        match names {
+            Some(n) => self.set_cursor_named(n),
+            None => {
+                if self.ssd_cursor.take().is_some() {
+                    self.cursor_img = None;
+                    self.cursor_gen += 1;
+                    let (px, py) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
+                    self.damage.push((px - 64, py - 64, 128, 128));
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Set the themed cursor by name list (first hit wins) and
+    /// mark the image compositor-owned. No-ops while the same
+    /// glyph is already up. A theme miss releases ownership so
+    /// the default arrow returns instead of a stale zone glyph.
+    fn set_cursor_named(&mut self, names: &[&str]) {
+        for name in names {
+            let key = (name.to_string(), 24u32);
+            let img = self
+                .cursor_cache
+                .entry(key)
+                .or_insert_with(|| crate::xcursor::load(name, 24))
+                .clone();
+            if let Some(img) = img {
+                if self.ssd_cursor.as_deref() == Some(*name) && self.cursor_img.is_some() {
+                    return; // same chrome glyph already up — nothing to do
+                }
+                self.cursor_img = Some(img);
+                self.ssd_cursor = Some(name.to_string());
+                self.cursor_gen += 1;
+                // A 128px rect at the pointer covers the old and
+                // new glyph.
+                let (px, py) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
+                self.damage.push((px - 64, py - 64, 128, 128));
+                self.dirty = true;
+                return;
+            }
+        }
+        // No theme image for this shape — drop our claim so a
+        // stale zone cursor can't linger.
+        if self.ssd_cursor.take().is_some() {
+            self.cursor_img = None;
+            self.cursor_gen += 1;
+        }
     }
 
     /// The frame's draw slots, emitted just before the window's

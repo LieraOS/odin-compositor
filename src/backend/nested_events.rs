@@ -52,6 +52,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Nested {
                     );
                 }
             }
+            // Scroll — the host reports raw axis values; wheel
+            // steps arrive as ±15/±10 units, matching what
+            // ptr_axis expects after the libinput v120 divide.
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if let Some(c) = comp {
+                    let ax = match axis {
+                        WEnum::Value(wl_pointer::Axis::VerticalScroll) => 0,
+                        _ => 1,
+                    };
+                    c.ptr_axis(ax, value, 0);
+                }
+            }
             _ => {}
         }
     }

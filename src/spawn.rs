@@ -75,9 +75,37 @@ pub fn autostart_cmds() -> Vec<String> {
 /// Run all autostart commands — called once the compositor
 /// socket is listening so every spawned client connects cleanly.
 /// `extra` carries -S/--session commands from the command line.
-pub fn run_autostart(extra: &[String], display: Option<u32>) {
-    for cmd in autostart_cmds().iter().chain(extra.iter()) {
+///
+/// Session commands are the SESSION LEADER in the wlroots/labwc
+/// convention: when the session script exits, the session is
+/// over and the compositor must follow — labwc exits when its
+/// `-S` child dies, and the ragnar wrapper relies on exactly
+/// that for logout. Their Child handles therefore go to the
+/// caller for liveness watching; autostart-file lines are plain
+/// clients and stay fire-and-forget.
+pub fn run_autostart(extra: &[String], display: Option<u32>) -> Vec<std::process::Child> {
+    for cmd in autostart_cmds() {
         info!(cmd, "autostart: spawn");
-        spawn_cmd(cmd, display);
+        spawn_cmd(&cmd, display);
     }
+    let mut leaders = Vec::new();
+    for cmd in extra {
+        info!(cmd, "autostart: session command");
+        if let Some(child) = spawn_cmd_handle(cmd, display) {
+            leaders.push(child);
+        }
+    }
+    leaders
+}
+
+/// Spawn a session command and keep the Child — unlike
+/// `spawn_cmd` the handle survives so the event loop can notice
+/// the session leader exiting.
+fn spawn_cmd_handle(cmd: &str, display: Option<u32>) -> Option<std::process::Child> {
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c").arg(cmd).env("WAYLAND_DISPLAY", socket_name());
+    if let Some(d) = display {
+        c.env("DISPLAY", format!(":{d}"));
+    }
+    c.spawn().ok()
 }

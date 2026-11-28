@@ -86,6 +86,29 @@ impl CompState {
             self.repeat_key = None;
             self.repeat_next = None;
         }
+        // Releasing Meta clears every held nav bit — releasing
+        // the modifier before the arrow must not leave the
+        // camera drifting.
+        if self.udev_mods & 8 == 0 {
+            self.spatial.keys.0 = 0;
+        }
+        // Nav-key releases clear their bit even when the pointer
+        // left the spatial output since the press.
+        if !pressed {
+            if let Some(b) = super::spatial::nav_bit(key) {
+                self.spatial.keys.set(b, false);
+            }
+        }
+        // Spatial camera — Super+arrows/PgUp/PgDn fly the view
+        // while the pointer sits on a spatial output. Held bits
+        // integrate per tick in spatial_tick; the keys are
+        // consumed, never forwarded to the client.
+        if pressed && self.udev_mods & 8 != 0 && self.spatial_at(self.ptr_pos.0, self.ptr_pos.1) {
+            if let Some(b) = super::spatial::nav_bit(key) {
+                self.spatial.keys.set(b, true);
+                return;
+            }
+        }
         self.send_key(key, pressed);
     }
 }

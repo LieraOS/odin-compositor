@@ -254,7 +254,7 @@ pub fn probe_atomic(
     conn: &drm::control::connector::Info,
     crtc: drm::control::crtc::Handle,
     name: &str,
-) {
+) -> Option<drm::control::property::Handle> {
     /// Connector-level knobs — VRR/HDR/EDID live here.
     const CONN_PROPS: &[&str] = &[
         "VRR_ENABLED",
@@ -279,6 +279,7 @@ pub fn probe_atomic(
         "GAMMA_LUT",
     ];
     let mut found: Vec<String> = Vec::new();
+    let mut vrr = None;
     if let Ok(set) = card.get_properties(conn.handle()) {
         for (h, v) in &set {
             let Ok(info) = card.get_property(*h) else {
@@ -287,6 +288,13 @@ pub fn probe_atomic(
             let n = info.name().to_string_lossy().into_owned();
             if CONN_PROPS.iter().any(|i| n == *i) {
                 found.push(format!("{n}={v}"));
+            }
+            // The handle itself is the capability — drivers that
+            // implement adaptive sync (amdgpu, i915) expose
+            // VRR_ENABLED, drivers that don't (nvidia blob)
+            // simply never list it.
+            if n == "VRR_ENABLED" {
+                vrr = Some(*h);
             }
         }
     }
@@ -302,6 +310,7 @@ pub fn probe_atomic(
         }
     }
     tracing::info!(output = %name, "atomic caps: {}", found.join(" "));
+    vrr
 }
 
 /// Human-readable dump of the scan — the phase-1 proof output.

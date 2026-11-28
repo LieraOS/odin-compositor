@@ -193,6 +193,16 @@ impl CompState {
         let Some(g) = self.grab.take() else {
             return;
         };
+        self.grab_end_apply(g);
+        // The drag cursor is over — hover feedback re-arms for
+        // whatever sits under the pointer now (a release with
+        // no following motion must not keep the resize glyph).
+        self.ssd_hover_cursor(self.ptr_pos.0, self.ptr_pos.1);
+    }
+
+    /// The grab's release semantics — policy drop for a move,
+    /// final non-Resizing configure for a native xdg resize.
+    fn grab_end_apply(&mut self, g: super::seat::Grab) {
         if let GrabKind::Move { .. } = g.kind {
             // The drop output's policy takes over — folding into
             // a tiling grid or restoring the natural floating

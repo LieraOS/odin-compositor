@@ -39,16 +39,46 @@ impl CompState {
             })
             .unwrap_or_default();
         let clip = damage.map(|_| local.as_slice());
+        // Spatial output — the 3D street scene rasterizes first
+        // (sky + grid + billboards in painter order), then the
+        // HUD pass below draws chrome over it unchanged. The
+        // scene build is shared with the Vulkan path; the pick
+        // slots and the sky ride the same SpatialScene.
+        let sp_scene = if self.spatial_at(ox as f64, oy as f64) && !self.session_locked() {
+            Some(super::spatial::scene::build(self, fw as f32, fh as f32))
+        } else {
+            None
+        };
+        if let Some(sp) = &sp_scene {
+            super::spatial::raster::paint(frame, fw, fh, sp, clip);
+        }
         // The scene order — layers, windows, popups, lock gating —
         // is shared with the GPU backends via scene().
         for item in self.scene() {
             match item {
                 SceneItem::Surf { surf, x, y } => {
+                    // Spatial-mapped surfaces already painted as
+                    // billboards — wallpaper and window rects are
+                    // stale 2D space here, never HUD content.
+                    let mapped = sp_scene
+                        .as_ref()
+                        .is_some_and(|sp| sp.by_surf.contains_key(&surf.id()));
+                    let wallpaper = sp_scene.is_some()
+                        && self.layers.iter().any(|l| {
+                            l.kind == super::layer::LayerKind::Background && l.surf == surf
+                        });
+                    if mapped || wallpaper {
+                        continue;
+                    }
                     if let Some(sd) = surf.data::<SurfaceData>() {
                         draw_at(frame, fw, fh, sd, x - ox, y - oy, clip);
                     }
                 }
                 SceneItem::Fill { x, y, w, h, rgba } => {
+                    // SSD chrome has no meaning on the street.
+                    if sp_scene.is_some() {
+                        continue;
+                    }
                     fill_rect(frame, fw, fh, x - ox, y - oy, w, h, rgba, clip);
                 }
             }
@@ -169,7 +199,7 @@ fn fill_rect(
 
 /// Draw the shown buffer at explicit output-local coords.
 /// Returns false when there is nothing to show.
-fn draw_at(
+pub(crate) fn draw_at(
     frame: &mut [u8],
     fw: u32,
     fh: u32,

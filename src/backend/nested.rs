@@ -117,6 +117,9 @@ pub fn run() -> Result<()> {
         .map(|(p, fd)| {
             comp_state.x_display = Some(p.display);
             comp_state.xwl_client = Some(p.client.clone());
+            comp_state
+                .client_names
+                .insert(p.client.id(), "Xwayland".into());
             (crate::xwm::XwmState::Pending(p), fd)
         });
     let x_display = comp_state.x_display;
@@ -249,6 +252,16 @@ pub fn run() -> Result<()> {
                     {
                         let c = state.comp.as_mut().unwrap();
                         crate::compositor::pump(c, &listening)?;
+                        // Security-context sockets — same drain the
+                        // udev tick runs; nested sessions accept
+                        // sandboxed clients identically.
+                        super::secctx::drain(c);
+                        // Settings ops + snapshot publish — the
+                        // same drain the udev tick runs.
+                        crate::compositor::settings::drain(c);
+                        // Spatial camera — same per-tick drive
+                        // the udev loop runs.
+                        c.spatial_tick();
                     };
                     break;
                 }
@@ -329,7 +342,22 @@ pub fn run() -> Result<()> {
         let dmg = {
             let comp = state.comp.as_mut().unwrap();
             comp.damage_taken = false;
-            comp.present_damage()
+            let d = comp.present_damage();
+            // A spatial NESTED-1 composites the live scene — its
+            // billboards sample window textures, so a global-space
+            // rect can never clip the right pixels. Any damage at
+            // all repaints the whole frame.
+            let spatial = comp
+                .layout
+                .outputs
+                .get("NESTED-1")
+                .map(|o| o.policy == crate::wm::LayoutPolicy::Spatial)
+                .unwrap_or(false);
+            if spatial && d.as_ref().is_some_and(|r| !r.is_empty()) {
+                None
+            } else {
+                d
+            }
         };
         // zwlr_output_power_manager_v1 — a powered-down nested
         // output stops compositing and presenting, exactly like

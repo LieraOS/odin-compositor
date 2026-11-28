@@ -4,6 +4,30 @@
 
 ## Done
 
+- `ext_pointer_warp` (wp_pointer_warp_v1) — client-requested
+  pointer repositioning for games warping the cursor to their
+  anchor. Spec rules implemented literally: serial validated
+  against real enter serials tracked per client
+  (`last_enter_serial`), target bounds-checked inside the
+  surface, warp honored only for the focused or implicitly
+  grabbed surface and routed through the same ptr_motion path
+  as libinput deltas (confine clamping stays correct).
+  examples/warp_proto_test verified end-to-end on nested.
+- Texture-upload starvation across outputs fixed — the shared
+  `SurfaceData.upload_damage` was consumed by EVERY output's
+  render pass before the visibility skip, so a surface invisible
+  on the rendering output still had its commit damage cleared
+  there. With the first output repainting constantly (clock,
+  Steam, any activity), the second output's texture cache never
+  received the pixels: shm surfaces froze on the non-primary
+  monitor until a move forced a cache-miss full upload. Damage
+  is now consumed only past the visibility skip, the
+  accumulation carries its start generation, and `queue_draw`
+  validates it against the texture's cached generation — a
+  patch whose rects miss commits another output consumed is
+  impossible by construction (full upload instead), which makes
+  the per-backend texture caches correct for multi-output
+  surfaces as well.
 - `dump-frame` no longer freezes the session — the dump read
   ~9 MB pixel-by-pixel out of a write-combined dumb-BO mapping
   and wrote the PPM synchronously inside `present()`, blocking
@@ -90,6 +114,33 @@
   single parity; blocked set = scanned + flip-pending; no free
   parity re-presents the last retired frame. Fence-reset dead
   parities can no longer wedge the queue into CPU demotion.
+- Staged-parity protection (2026-11): a frame whose flip
+  the pending gate deferred (re-staged by `frame_present`, or
+  settle's offer stashed on denial) holds pixels the CRTC will
+  scan on its retry — the render pass must never pick that
+  parity as target, or the screen shows the clear color
+  mid-draw (the red flicker during window drags). The staged fb
+  rides in the blocked set — transiently, only while its flip
+  waits. A PERMANENT candidate exclusion (always skipping
+  `last_out`) starved the render pipeline instead: blocked(2) +
+  retired + permanent = all three parities gone, every render
+  collapsed into the n==0 fallback and client uploads stopped
+  (Steam's window stayed blank) — reverted same day.
+- Composite flips are never ASYNC (2026-11): a single client's
+  wp_tearing_control_v1 hint used to switch EVERY output's
+  composited page-flips to ASYNC_PAGE_FLIP — immediate mid-scan
+  flips at tick rate, visible as region flicker around
+  updating windows. ASYNC now belongs to the direct-scanout
+  path alone (the surface that asked for tearing), matching
+  wlroots semantics; the composited output always presents at
+  vblank.
+- Event-driven page flips (2026-11): every flip requests
+  DRM_MODE_PAGE_FLIP_EVENT; one pending flip per CRTC gates
+  re-offers, completions drain once per tick from the shared
+  card event stream and route by CRTC — per-output drains would
+  let whichever output reads first eat the other's completions
+  (the frozen second monitor). A 500ms watchdog unsticks a
+  driver that eats the event.
 - Offscreen surface culling — surfaces outside an output's
   rect skip upload+draw instead of landing in every output's
   texture cache; per-frame upload volume and counts log as
@@ -177,7 +228,9 @@
 - Vulkan renderer end-to-end: device context, graphics pipeline,
   surface texture uploads, compositing, readback — verified by the
   automated `--vk-render-test` on real hardware
-- Renderer cascade Vulkan → GLES → CPU per output
+- Renderer cascade Vulkan → CPU per output (the GLES
+  middle tier was a stub and is removed — honest cascade;
+  GLES returns only if real no-Vulkan hardware shows up)
 - Session integration: `startodin` wrapper (takes the session
   shell command and passes it through as `-S`),
   wayland-session entry via `startodin`
@@ -509,16 +562,46 @@
 
 ## Known issues
 
-- **SSD frame grab zones are the drawn 1px borders only** —
-  `GRIP` (the documented 6px invisible resize-grip) is used
-  solely for corner detection inside the decorated extent; the
-  outer margin it describes is never applied, so edge/corner
-  grabs on framed windows are nearly unhittable. An invisible
-  grip band outside the visible border is owed.
-- **No hover cursor-shape feedback on SSD frames** —
-  `ssd_pick` only runs on button press, so the pointer never
-  signals resizability over a compositor frame; a motion-time
-  zone check + cursor-shape switch is owed.
+- **SSD grips + hover cursor — fix landed, verification
+  pending**: `ssd_pick` now hits an invisible GRIP band grown
+  around the whole decorated extent (top edge and top corners
+  included, previously missing entirely), and
+  `ssd_hover_cursor` runs the zone pick every un-grabbed
+  motion frame so the pointer signals resizability — themed
+  Xcursor per zone, compositor-owned via `ssd_cursor` so
+  client shapes still win under last-request-wins. Grabs arm
+  their drag glyph at press and re-arm hover at release.
+  Needs a live session pass: band feel at screen edges,
+  overlapping-frame band priority, theme-name coverage across
+  cursor themes.
+- **Minimized windows unrestorable — fix landed, verification
+  pending**: every restore path raised + focused the surface
+  but left `sd.minimized` set, so a minimized window stayed
+  invisible while its taskbar entry kept reporting clicks as
+  handled. `fth::Request::Activate` (taskbar click), the X11
+  `net_active_window` client message and ICCCM `WM_CHANGE_STATE`
+  `NormalState` (previously ignored — only `IconicState` was
+  handled) now all clear the flag; `_NET_WM_STATE_HIDDEN`
+  add/remove/toggle maps onto it too. Only `UnsetMinimized`
+  (taskbar right-click "restore") worked before. Needs live
+  verification: minimize via taskbar + keyboard, restore via
+  click, `_NET_ACTIVE_WINDOW` and `wmctrl -b remove,hidden`.
+- **Layer-commit flood froze the session — fix landed,
+  soak pending**: a fullscreen layer client (taskbar-owned
+  overlay, 1920×1200) burst-committed hundreds of 9 MB buffers
+  per minute (19:26–19:54 bursts during taskbar interaction,
+  log ends mid-storm 19:54:37) right before the whole machine
+  became unresponsive — compositor event loop saturated by
+  per-commit texture uploads. Backpressure now lands in
+  commit_apply: a sliding 1 s window counts commits per client
+  (240/s ceiling — ~4× the fastest refresh, no legitimate
+  workload out-commits it), three consecutive flooded windows
+  disconnect the client with a wl_display.implementation
+  protocol error naming the surface it flooded through.
+  One strike warns in the log with the client's comm. Repro
+  path to verify: ragnar-taskbar in a bare odin session,
+  open/hover task menus repeatedly — the session must survive
+  and the flood client must appear in the log.
 - **Fullscreen-animation flicker — fix landed, verification
   pending**: the Vulkan parity retirement picked the
   last-iterated slot index as "newest", which is not the
@@ -528,25 +611,42 @@
   cover_seq. Needs a real-session soak test (fullscreen video
   on one output); if it still flickers, next step is a
   frame-dump / parity-choice trace.
-- **Session activation environment can go stale** — clients
-  started by D-Bus activation (GApplication pattern) can see
-  the previous session's environment and silently never map
-  ("nothing launches", only a reboot cleared it);
-  `dbus-update-activation-environment` is not called in the
-  session wrapper path yet.
-- **GLES backend is a stub** — `GlesBackend::new` bails, so
-  the renderer cascade is Vulkan → CPU in practice.
+- **Session activation environment can go stale — partially
+  fixed, teardown gap remains**: `session_env::publish` pushes
+  WAYLAND_DISPLAY/DISPLAY/XDG_* into the dbus + systemd user
+  environments and now also starts `graphical-session-pre` /
+  `graphical-session` targets; the deb ships
+  `odin-portals.conf` (gtk default, ScreenCast/Screenshot via
+  wlr — Odin's own protocols). Verified live: a wedged
+  previous session left `xdg-desktop-portal` running under a
+  dead labwc WAYLAND_DISPLAY (loginctl session stuck
+  `closing`), and a ragnar-taskbar launch ate 2× 25 s D-Bus
+  activation timeouts (~50 s to map) while the systemd job
+  queue drained the old session's teardown; fresh activation
+  after cleanup: 91 ms. Remaining gap: dbus-daemon-spawned
+  services live in the dying session's scope and escape
+  target lifecycle — session scripts must not leave a wedged
+  `closing` session behind (ragnar teardown hang is the
+  observed case, track separately).
+- ~~GLES backend was a stub~~ — resolved by removal:
+  `src/renderer/gles.rs` deleted, the cascade is honestly
+  declared Vulkan → CPU. Target hardware (NVIDIA/AMD/Intel
+  desktops) all speak Vulkan; a ~500-line renderer for
+  no-Vulkan GPUs that can't be tested is worse than none.
 - **`eglSetDamageRegion` spam** — client/driver-side
   (egl-wayland2/egl-x11 lack `EGL_KHR_partial_update`;
   function is a documented no-op on NVIDIA). Not Odin's —
   recorded here so it stops being re-diagnosed.
-- **Popups land at the raw anchor position** —
-  `xdg_positioner` stores size/anchor_rect/anchor/gravity/
-  offset but `set_constraint_adjustment`, `set_reactive` and
-  `set_anchor_point` fall through unhandled, so no
-  flip/slide/resize solving exists. A menu anchored near an
-  output edge opens at the unadjusted rect — reported as
-  "menus open at the wrong spot". Constraint solving is owed.
+- ~~**Popups land at the raw anchor position**~~ — SOLVED:
+  `set_constraint_adjustment` is stored, the positioner math
+  lives in `positioner.rs` as pure unit-tested functions, and
+  `resolve_constrained` applies FlipX/FlipY (mirroring anchor
+  AND gravity) then SlideX/SlideY against the parent output's
+  usable rect. Layer-shell popups re-resolve at reparent time
+  against the real layer geometry — the placeholder-parent
+  resolution that placed panel menus at wrong positions is
+  gone. (`set_reactive` re-solving on parent move remains
+  unimplemented.)
 - **Window-control hit zones offset on some clients** —
   on some applications the clickable area for
   minimize/maximize/close sits visibly off the drawn button
@@ -603,16 +703,19 @@
 The path from session entry to default compositor, in order.
 Everything above stays true; this is the sequencing.
 
-- [ ] Daily-UX blockers first (see Known issues): xdg_positioner
-      constraint solving (edge-anchored menus land unadjusted),
-      SSD grip zones + hover cursor feedback, cursor-shape chain
+- [ ] Daily-UX blockers first (see Known issues):
+      ~~xdg_positioner constraint solving~~ (landed: flip/slide
+      against the usable output rect, layer-shell reparent
+      re-solve, unit-tested), ~~SSD grip zones + hover cursor
+      feedback~~ (landed, live
+      verification pending), cursor-shape chain
       audit, dbus-update-activation-environment in the session
       wrapper path
-- [ ] GPU screencopy path (see Protocols): dmabuf clients visible
-      in captures + output capture served from the rendered frame
-      via GPU readback — removes the last CPU composite on the hot
-      path ("everything hardware-accelerated" becomes literally
-      true) and unblocks ragnar-screenshot/OBS/portal captures
+- [x] GPU screencopy path (landed): output capture reads the
+      scanout dumb BO the GPU rendered into — dmabuf clients
+      (Steam, GL Firefox) are visible in captures because their
+      pixels never leave the scanout frame. CPU composite remains
+      as fallback (nested, client direct-scanout, startup).
 - [ ] Settings surface: Ragnar Settings compositor panel drives
       the full option depth (per-output layout policy, bindings,
       input feel, renderer flags) through the config dir — the
@@ -636,28 +739,55 @@ Everything above stays true; this is the sequencing.
 
 The third layout mode next to Floating and Tiling: an optional
 3D space the user enters deliberately — not a 3D-only
-compositor. Inspiration: the Gibson scene in *Hackers* (1995) —
-the city dissolving into circuit boards, towers as data
-structures. Three layers, only one of them compositor work:
+compositor. The concept: spatial visualization of hierarchical
+structure — system elements and data trees are laid out as
+navigable 3D geometry, exploiting that human spatial memory
+outperforms list recall. Three layers, only one of them
+compositor work:
 
-- [ ] **Chip-city launcher (app)** — a fullscreen/layer-shell
-      Wayland client rendering the circuit-city; raycast hits on
-      chips launch apps via xdg_activation (camera fly-in →
-      Valkyrie opens). Zero compositor work — every surface is
-      already a Vulkan texture, the city is just a client.
-- [ ] **fsv-style 3D filesystem navigator (app)** — directories
-      as buildings the user dives into, deeper per click. The
-      Jurassic-Park-era `fsv` rebuilt on modern Vulkan;
-      candidate for a Valkyrie "city view" mode. The hard part
-      is the tree-layout algorithm for huge directories, not 3D.
-- [ ] **Windows in 3D space (compositor)** — real clients on 3D
-      quads under a perspective camera. Rendering is the small
-      part (a different projection matrix — Wayland surfaces are
-      already dmabuf/Vulkan imports); the real cost is input:
-      inverse-projecting the pointer ray into transformed space
-      for correct hit-testing, plus focus/grab semantics. Only
-      after the 2D desktop is rock-solid — strictly opt-in,
-      like Floating and Tiling are per-output today.
+- [ ] **Spatial launcher (app)** — a fullscreen/layer-shell
+      Wayland client rendering a navigable 3D arrangement of
+      system elements; raycast hits launch apps via
+      xdg_activation (camera fly-in → Valkyrie opens). Zero
+      compositor work — every surface is already a Vulkan
+      texture, the arrangement is just a client.
+- [ ] **3D filesystem navigator (app)** — directories as spatial
+      structures the user descends into, one level per click —
+      the fsv concept rebuilt on modern Vulkan; candidate for a
+      Valkyrie spatial-view mode. The hard part is the
+      tree-layout algorithm for huge directories, not 3D.
+- [~] **Windows in 3D space (compositor)** — real clients on 3D
+      quads under a perspective camera. `Spatial` is the third
+      `LayoutPolicy` in the same switch ring (per-output +
+      default baseline — "one monitor 3D, the other 2D" falls
+      out of the model for free). Switching runs through the
+      D-Bus settings interface (org.liera.Odin.Settings —
+      landed), never a magic hotkey; the whole scene is
+      parametric via SetSpatialParam (camera.*, street.*,
+      grid.*, scene.*) for the Ragnar Settings editor.
+      **Landed:** scene builder (street layout — toplevels
+      alternate left/right, frontmost nearest; popups and
+      subsurfaces ride their parent's plane; floor grid + sky
+      clear), perspective-correct CPU rasterizer with
+      conservative sub-pixel coverage (verified live in the
+      nested backend — `ODIN_NESTED_TEST=1` dumps the frame),
+      the Vulkan spatial pipeline (second pipeline sharing the
+      render pass, 96-byte push block: mvp+uv+tint), ray-pick
+      pointer projection (nearest slot wins, input regions and
+      client gating match the 2D path), camera flight on all
+      three input paths — scroll on empty scene space dollies
+      (horizontal strafes), left-drag on empty space orbits
+      (world-follow), two-finger touch pinch/drag does the
+      same on touchscreens, Super+arrows/PgUp stays as the
+      keyboard fallback; scroll over a billboard still reaches
+      the window. HUD chrome — top/overlay layers, X11 menus,
+      IME popups, cursor — stays 2D.
+      **Still open:** the Vulkan path is untested on real
+      hardware (needs an installed session — nested uses the
+      CPU rasterizer); scene styles beyond the street layout
+      (free arrangement, category islands) are parameter-tree
+      candidates; the Ragnar Settings editor UI is the
+      phase-3 consumer.
 
 Why Odin is the right place for this: every Wayland surface is
 already a GPU texture — a labwc-class compositor could never do
@@ -684,21 +814,56 @@ makes it feasible.
 
 ## Protocols and desktop
 
-- DMABUF screencopy path (SHM capture exists)
-- Protocol gaps for full coverage (audit 2025): adaptive
-  sync/VRR is refused in zwlr_output_manager validation —
-  no VRR path exists at all, notable for gaming loads;
-  wp_fifo_v1 + wp_commit_timing_v1 (frame pacing, newer
-  clients request it); ext_transient_seat_v1 (nested/VM
-  sessions); wp_color_manager_v1 (HDR — roadmap tier);
-  drm_lease (VR headsets); wp_security_context_v1 (sandbox
-  metadata); ext_pointer_warp (niche)
+- ~~DMABUF screencopy path~~ (landed — capture reads the GPU-rendered scanout BO; dmabuf content visible)
+- ~~Protocol gaps for full coverage: adaptive sync/VRR~~ —
+  IMPLEMENTED probe-driven (2026-11): the atomic-caps probe
+  returns the VRR_ENABLED property handle per connector;
+  output-management validation refuses set_adaptive_sync only
+  where the driver lacks it, OutOp::AdaptiveSync toggles the
+  real kernel property via object-set-property, and
+  head.adaptive_sync reports the live state. On the current
+  NVIDIA stack the property is absent (probed, logged at
+  startup — NV-control metamodes are an X11-only proprietary
+  path a direct-DRM compositor cannot use), so requests stay
+  refused as honest hardware truth; on amdgpu/i915 the same
+  code path enables adaptive sync end-to-end with zero
+  changes. ~~wp_security_context_v1~~ (sandbox metadata —
+  landed: listener fds polled per tick, context tagged on the
+  accepted client's CData, nested contexts and non-listening
+  fds refused per spec, live-verified in the nested selftest).
+  Remaining protocol gaps: ext_transient_seat_v1 (nested/VM
+  sessions — needs per-seat input state: wl_seat resources
+  carry no seat identity and all pointer/keyboard focus state
+  is single-seat today, so an honest transient seat is the
+  multi-seat refactor, not a stub); wp_color_manager_v1 (HDR —
+  roadmap tier). ~~wp_drm_lease_v1~~ (VR headsets — landed:
+  device global per DRM card grouped by st_rdev, drm_fd +
+  connector burst on bind, wrong_device/duplicate_connector/
+  empty_lease per spec, submit queues onto the backend tick
+  which runs create_lease over connector+CRTC handles — multi-
+  connector leases cover all same-card targets, granted leases
+  flag the outputs `leased` (frame loop skips them entirely),
+  lease-object death or client disconnect revokes, connector
+  unplug sends finished + revoke + `withdrawn` while the card
+  handle is still reachable; lease_proto_test ships for the
+  real-session verify — nested correctly exposes no global)
 - Output-management follow-ups: real DRM re-modeset on apply
   (the layout records the mode; the atomic modeset lands in
   the backend), hotplug head/finished events, live primary
   selection
-- D-Bus settings interface (+ commit/confirm channel for
-  watchdog-protected provisional applies — see roadmap)
+- ~~D-Bus settings interface~~ — landed: `org.liera.Odin` /
+  `/org/liera/Odin` serving `org.liera.Odin.Settings` on a
+  dedicated zbus thread; handlers never touch CompState (reads
+  hit a published snapshot, writes queue as SettingsOps the
+  frame tick applies — same deferred-apply discipline as
+  lease/outcfg). Verified live over the bus: LayoutPolicies,
+  Outputs map, DefaultPolicy property, SetPolicy applies +
+  PolicyChanged signal, invalid policy refused with
+  InvalidArgs, spatial param set/remove + SpatialParamChanged.
+  The spatial parameter tree is the phase-3 editor surface
+  for the 3D layout mode. Still open on this line: the
+  commit/confirm channel for watchdog-protected provisional
+  applies — see roadmap
 - ~~Optional SSD renderer for CSD-incapable clients~~ —
   landed: `ssd.rs` frame renderer + decoration negotiation
   pick SSD for `Auto`/`Server`
@@ -722,6 +887,17 @@ makes it feasible.
 - [ ] Vulkan texture-cache eviction gate was dead code: it sat after queue_submit+in_flight[cur]=true, so `!in_flight.any()` never held — imported dmabuf textures accumulated forever (VRAM leak matching the hard-freeze signature). Gate now exempts `cur` — its fresh submission can only sample `live` textures — and opens whenever the older parities retire
 - [ ] libinput scroll axes now guarded with has_axis before scroll_value/scroll_value_v120 — unguarded reads logged "client bug: value requested for unset axis" per wheel tick (3899 lines in 4 days of stderr.log)
 - [ ] Connector naming now uses interface_id (per-type index → "DP-3") instead of the DRM object id ("DP-107"), and EDID serial prefers the 0xFF string descriptor over the numeric field — the convention clients expect. Output-management clients now see the same names/serials they see elsewhere, so display-profile matching and any persisted primary-monitor setting can no longer be poisoned cross-session
+- [ ] Layer surfaces now honor their bound wl_output — layer_output_rect resolved every layer to the primary rect, so taskbar/wallpaper/icon layers all piled onto the primary monitor and the secondary output ran with NO Top/Overlay items at all. On that layerless output a lone fullscreen dmabuf window (Steam) qualified as a direct-scan candidate: the CRTC scanned its buffer while the compositor kept compositing elsewhere — the proven mechanism behind "windows freeze on the second monitor under multi-window conditions" (client commits + frame callbacks + rendered dump all verified healthy). us/place_layer/usable_rect_of now resolve the bound output's connector via the wl_resource udata name; exclusive zones eat into the output the layer is actually on
+- [ ] `Layout::set_primary` no longer re-runs the auto side-by-side relayout — the flag drives spawn/fullscreen/layer fallbacks while positions belong to the display profile; relayout would have teleported a right-hand primary to the origin
+- [ ] Session primary hint: backend polls $XDG_RUNTIME_DIR/ragnar/xwayland-primary every 30 ticks (~0.5 s) — same file ragnar-display-svc publishes for XWayland — and re-flags the layout primary live; absent file keeps the current flag (advisory, never a reset)
+- [ ] page_flip rejections now counted + logged (`flip_denials` — first 3 then every 60th) — a permanently denied flip freezes the output at the last scanned fb with zero log trace, the exact signature of the second-monitor freeze; direct scanout enter/leave is logged too so a stuck client-fb scanout can't hide silently
+
+- [ ] xdg_positioner constraint solving landed — `set_constraint_adjustment` stored; `positioner.rs` holds the placement math as pure functions with 7 unit tests (flip preference, slide clamping, corner anchors, no-bit passthrough); `resolve_constrained` mirrors anchor AND gravity for FlipX/FlipY and clamps SlideX/SlideY against the parent output's usable rect; layer-shell popups re-resolve at reparent against real layer geometry (previously resolved once against the 0x0 placeholder parent — panel menus landed at raw anchor positions)
+- [ ] Screencopy reads the GPU-rendered frame — scanout dumb BOs are CPU-mappable by design (`scan_maps` already existed for dumps); `src/scanout.rs` shares per-output map/pitch/scanned-parity between backend and compositor; capture copies the scanned parity rows (dmabuf clients like Steam visible — their pixels never exist in CPU memory, so the per-surface CPU composite structurally could not contain them); CPU composite retained as fallback (nested, client direct-scanout, pre-first-flip); overlay_cursor drawn manually since the hw cursor plane never lands in scanout memory
+- [ ] Session-exit path completed — ragnar-session's logout orchestration ended with exit(0) and never terminated the logind session (Odin runs inside session-N.scope and was never told); logout now calls logind TerminateSession (XDG_SESSION_ID, GetSessionByPID fallback) which SIGTERMs the whole scope; Odin handles SIGTERM/SIGINT through a signal-flag + the ordered quit path (src/sigterm.rs) instead of dying mid-frame
+
+- [ ] Session-leader lifetime tie — `odin -S` now follows the wlroots/labwc convention: the session command IS the session leader and its exit ends the compositor. Spawned session children are reaped per tick (`session_leaders`); leader exit sets the clean quit path. This was the missing half of the logout chain — under labwc, ragnar-session's exit ended the session script and labwc followed; Odin kept running headless because nobody watched the child
+- [ ] Cursor ownership aligned with wlroots/labwc — focus changes no longer hard-clear the client cursor image; the last armed image stays until the entered client re-arms on `enter` (all toolkits do). XWayland only forwards X-side cursor CHANGES, so the aggressive clear left a window where nobody owned the image and the fallback glyph stuck over X11 windows. SSD chrome shape still clears at the boundary (chrome hover ends by definition)
 
 ## Working plan
 
@@ -737,5 +913,12 @@ last).
 - [ ] Override-redirect clicks no longer take keyboard focus — hit_window→set_kbd_focus fired SetInputFocus on the popup, the resulting FocusOut at the owning window rolled Firefox doorhangers closed on first click. OR popups now receive the press without focus/raise
 - [ ] Output stack rebuilt to hardware truth: EDID base-block parser (make/model/serial from the connector's EDID blob property), real phys_mm + real refresh everywhere (wl_output.geometry/mode, head.physical_size) — the 275×155mm/60Hz/“odin” placeholders are gone
 - [ ] Full mode lists advertised: every connector mode becomes a wl_output mode event + zwlr_output_head_v1 mode object so wlr-randr/wdisplays/kanshi see real choices
-- [ ] zwlr_output_manager_v1 now reaches hardware: strict validate (mode must be advertised, transform=Normal only, adaptive_sync refused) → honest `failed` instead of silent ignore; commit queues OutOps the event loop executes — real re-modeset (buffers torn down, backend rebuilt, crtc re-armed), viewport origin move, immediate CRTC blank on disable
+- [ ] zwlr_output_manager_v1 now reaches hardware: strict validate (mode must be advertised, transform=Normal only, adaptive_sync honoured where VRR_ENABLED is probed) → honest `failed` instead of silent ignore; commit queues OutOps the event loop executes — real re-modeset (buffers torn down, backend rebuilt, crtc re-armed), viewport origin move, immediate CRTC blank on disable
 - [ ] Monitor hotplug: udev drm-subsystem monitor in the calloop → hotplug::rescan diffs connectors vs layout — add (right of bounding box, Output::new, wl_output global, head announce), remove (CRTC blank, drop, global withdraw, head.finished), metadata refresh in place; surviving outputs keep their positions
+- [ ] Present monotonicity guard — live log proved ~14k `page_flip EBUSY` denials/session: `frame_present` (staged) and `settle` (retired parity) both flipped every pass; whichever lost the pending-flip race dropped its frame, and an older retired fb could win and visibly regress the CRTC. `present()` now bounds every offer by its damage seq (`presented_seq` field) and refuses anything not strictly newer; denial log tags the caller (`staged`/`settle`/`direct`)
+- [ ] Cursor-shape denials diagnosed — `wp_cursor_shape SetShape` was being rejected by the pointer-focus gate (`state.focus` != caller's surface); denial/accept logs now carry caller + focus-owner client ids to name the offending pair
+- [x] Start-menu placement — layer popups were resolved against a 0x0 placeholder parent at xdg-creation and never re-resolved when zwlr_layer_surface.get_popup reparented them; they now re-solve against the real layer geometry + usable rect
+- [x] Logout/session-exit — two missing links fixed: ragnar-session ended the orchestration with exit(0) without ever terminating the logind session (the compositor, running inside session-N.scope, was never told); logout now calls logind TerminateSession which SIGTERMs the whole scope. Odin additionally handles SIGTERM/SIGINT through its ordered quit path instead of dying mid-frame (src/sigterm.rs)
+- [ ] EBUSY-dropped frames no longer vanish — `present()` returns retry status; `frame_present` re-stages a denied frame and re-arms `comp.dirty` so the next tick retries instead of stranding the client's `wl_surface.frame` callbacks. Live log showed the freeze signature: ~11 s of `frames=3` while typing, instantly unblocked by unrelated damage — a client pacing on `done` stalls when its frame's flip is dropped
+- [ ] Stash-wedge instrumentation — `stashed attach still unsignaled` warn fires when a fenced attach (syncobj timeline or dmabuf implicit) waits >~1 s; suspected mechanism for "one surface frozen while presents flow" on NVIDIA implicit-sync dmabufs. wlroots comparison: same defer design but kernel eventfd wake (`drmSyncobjEventfd`) vs Odin's per-tick poll
+- [ ] Event-driven page flips — every flip now requests DRM_MODE_PAGE_FLIP_EVENT; `flip_pending` tracks the kernel's own in-flight state instead of racing blind (the ~14k/session EBUSY storm was self-inflicted double-flipping). `drain_flip_events` runs per tick, clears pending on PageFlip completion and immediately re-offers the newest queued frame — presents ride vblank cadence like wlroots/KWin. 500 ms watchdog unsticks a driver that ate the event. Card fd set O_NONBLOCK so receive_events can't hang the tick

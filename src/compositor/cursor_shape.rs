@@ -14,6 +14,7 @@ use wayland_protocols::wp::cursor_shape::v1::server::{
     wp_cursor_shape_device_v1 as csd, wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
     wp_cursor_shape_manager_v1 as csm,
 };
+use wayland_server::Resource;
 // Re-export — mod.rs names the global through this module.
 pub use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, WEnum};
@@ -113,6 +114,18 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                     .as_ref()
                     .is_none_or(|f| !state.client_matches(f, Some(client.clone())))
                 {
+                    static DENIED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let n = DENIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 5 || n % 60 == 0 {
+                        tracing::warn!(
+                            ?shape,
+                            caller = %state.client_name(Some(client)),
+                            focus = %state.client_name(state.focus.as_ref().and_then(|f| f.client()).as_ref()),
+                            xwl_caller = state.xwl_client.as_ref().is_some_and(|x| x.id() == client.id()),
+                            "cursor_shape SetShape denied — not pointer-focused"
+                        );
+                    }
                     return;
                 }
                 // Last request wins — a shape overrides whatever
@@ -127,6 +140,9 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                         .clone();
                     if let Some(img) = img {
                         state.cursor_img = Some(img);
+                        // The client claimed the pointer image —
+                        // chrome hover ownership ends here.
+                        state.ssd_cursor = None;
                         state.cursor_gen += 1;
                         // The cursor image changes in place —
                         // a 128px rect at the pointer covers
@@ -139,6 +155,7 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                 }
                 tracing::warn!("cursor shape: no theme image found");
                 state.cursor_img = None;
+                state.ssd_cursor = None;
                 state.cursor_gen += 1;
             }
             csd::Request::Destroy => {}

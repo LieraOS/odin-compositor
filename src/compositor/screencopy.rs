@@ -32,6 +32,12 @@ struct FrameData {
     /// Capture rect in GLOBAL space — the output origin and any
     /// requested region offset are already folded in.
     rect: (i32, i32, i32, i32),
+    /// Connector name of the captured output — the scanout-share
+    /// lookup key.
+    output: String,
+    /// The output's global-space origin — scanout memory is
+    /// output-local, so the capture rect translates back by this.
+    out_origin: (i32, i32),
     /// Client asked for the cursor inside the capture.
     overlay: bool,
     /// Spec: exactly one copy per frame object.
@@ -55,10 +61,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for CompState {
                 output,
             } => {
                 let (x, y, w, h) = output_rect(state, &output);
+                let name = output.data::<String>().cloned().unwrap_or_default();
                 let frame = init.init::<ZwlrScreencopyFrameV1, FrameData>(
                     frame,
                     FrameData {
                         rect: (x, y, w as i32, h as i32),
+                        output: name,
+                        out_origin: (x, y),
                         overlay: overlay_cursor != 0,
                         used: AtomicBool::new(false),
                     },
@@ -77,10 +86,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for CompState {
                 // Region coords are output-local — translate into
                 // global space so the blit viewport lands right.
                 let (ox, oy, ..) = output_rect(state, &output);
+                let name = output.data::<String>().cloned().unwrap_or_default();
                 let frame = init.init::<ZwlrScreencopyFrameV1, FrameData>(
                     frame,
                     FrameData {
                         rect: (ox + x, oy + y, width, height),
+                        output: name,
+                        out_origin: (ox, oy),
                         overlay: overlay_cursor != 0,
                         used: AtomicBool::new(false),
                     },
@@ -162,57 +174,58 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for CompState {
                     frame.failed();
                     return;
                 }
-                // composite() draws surfaces only — the backdrop
-                // a screenshot expects is our job: opaque black
-                // under everything.
-                if info.stride == w * 4 {
-                    // Tight stride — composite straight into the
-                    // client's pool, zero intermediate copies.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            map.ptr.add(info.offset as usize),
-                            (w * 4 * h) as usize,
-                        )
-                    };
-                    for px in dst.chunks_exact_mut(4) {
-                        px.copy_from_slice(&[0, 0, 0, 255]);
-                    }
-                    state.composite(
-                        dst,
-                        w as u32,
-                        h as u32,
-                        data.rect.0,
-                        data.rect.1,
-                        data.overlay,
-                        None,
-                    );
-                } else {
-                    // Padded stride — composite into a scratch
-                    // buffer, then copy row by row.
-                    let mut tmp = vec![0u8; (w * 4 * h) as usize];
-                    for px in tmp.chunks_exact_mut(4) {
-                        px.copy_from_slice(&[0, 0, 0, 255]);
-                    }
-                    state.composite(
-                        &mut tmp,
-                        w as u32,
-                        h as u32,
-                        data.rect.0,
-                        data.rect.1,
-                        data.overlay,
-                        None,
-                    );
-                    let dst = unsafe { map.ptr.add(info.offset as usize) };
-                    for row in 0..h as usize {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                tmp.as_ptr().add(row * (w * 4) as usize),
-                                dst.add(row * info.stride as usize),
-                                (w * 4) as usize,
+                // The capture source, in priority order:
+                //
+                // 1. The scanout bridge — the frame the GPU already
+                //    rendered for this output. This is the ONLY path
+                //    that sees dmabuf clients (Steam, Firefox GL):
+                //    their pixels never touch CPU memory, so the
+                //    per-surface composite below structurally cannot
+                //    contain them.
+                // 2. The CPU composite — fallback for outputs
+                //    without scanout sharing (nested mode, client
+                //    direct-scanout owning the CRTC, startup before
+                //    the first flip).
+                let lx = data.rect.0 - data.out_origin.0;
+                let ly = data.rect.1 - data.out_origin.1;
+                let mut tmp =
+                    crate::scanout::read(&state.scanout_share, &data.output, lx, ly, w, h)
+                        .unwrap_or_else(|| {
+                            let mut tmp = vec![0u8; (w * 4 * h) as usize];
+                            // composite() draws surfaces only — the backdrop
+                            // a screenshot expects is our job: opaque black
+                            // under everything.
+                            for px in tmp.chunks_exact_mut(4) {
+                                px.copy_from_slice(&[0, 0, 0, 255]);
+                            }
+                            state.composite(
+                                &mut tmp,
+                                w as u32,
+                                h as u32,
+                                data.rect.0,
+                                data.rect.1,
+                                false,
+                                None,
                             );
-                        }
+                            tmp
+                        });
+                // overlay_cursor — the hardware cursor plane never
+                // lands in scanout memory, so the capture draws the
+                // cursor image itself when the client asked for it.
+                if data.overlay {
+                    draw_cursor_overlay(state, &mut tmp, w, h, data.out_origin);
+                }
+                let dst = unsafe { map.ptr.add(info.offset as usize) };
+                for row in 0..h as usize {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            tmp.as_ptr().add(row * (w * 4) as usize),
+                            dst.add(row * info.stride as usize),
+                            (w * 4) as usize,
+                        );
                     }
                 }
+                drop(tmp);
                 // Contents are rows top-to-bottom — no y_invert.
                 frame.flags(scf::Flags::empty());
                 if frame.version() >= 2 {
@@ -231,6 +244,38 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for CompState {
             }
             scf::Request::Destroy => {}
             _ => {}
+        }
+    }
+}
+
+/// Draw the cursor into a capture frame — output-local pixels,
+/// `out_origin` is the output's global-space position. Covers
+/// the themed cursor image and the client-provided cursor
+/// surface, mirroring the composite pass's precedence.
+fn draw_cursor_overlay(
+    state: &CompState,
+    frame: &mut [u8],
+    fw: i32,
+    fh: i32,
+    out_origin: (i32, i32),
+) {
+    let cx = state.ptr_pos.0 as i32 - out_origin.0;
+    let cy = state.ptr_pos.1 as i32 - out_origin.1;
+    if let Some(img) = &state.cursor_img {
+        crate::cursor::blit_img(frame, fw as u32, fh as u32, img, cx - img.hx, cy - img.hy);
+        return;
+    }
+    if let Some(surf) = state.cursor_surf.as_ref().filter(|s| s.is_alive()) {
+        if let Some(sd) = surf.data::<super::SurfaceData>() {
+            super::composite::draw_at(
+                frame,
+                fw as u32,
+                fh as u32,
+                sd,
+                cx - state.cursor_hotspot.0,
+                cy - state.cursor_hotspot.1,
+                None,
+            );
         }
     }
 }

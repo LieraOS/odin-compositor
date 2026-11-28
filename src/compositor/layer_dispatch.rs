@@ -133,8 +133,48 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for CompState {
                 // this layer surface here — hit-tests, focus and
                 // the scene list all resolve against the parent.
                 let layer_surf = state.layers[i].surf.clone();
+                // The xdg-side creation resolved the positioner
+                // against the placeholder parent (the popup's own
+                // surface, size 0x0) — panels anchored at the
+                // screen edge therefore placed their menus at the
+                // raw anchor point, typically off-screen or on the
+                // wrong monitor. Re-solve now against the REAL
+                // layer geometry: panel rect as anchor surface,
+                // output usable rect as the constraint box.
+                let layer_rect = state.layers[i].rect;
+                let parent_pos = layer_surf
+                    .data::<SurfaceData>()
+                    .map(|sd| *sd.pos.lock().unwrap())
+                    .unwrap_or((layer_rect.0, layer_rect.1));
+                let parent_size = layer_surf
+                    .data::<SurfaceData>()
+                    .and_then(|sd| {
+                        sd.shown_buf
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|b| b.data::<super::BufInfo>().map(|bi| (bi.w, bi.h)))
+                    })
+                    .unwrap_or((layer_rect.2, layer_rect.3));
+                let usable = state
+                    .output_of(&layer_surf)
+                    .map(|o| state.usable_rect_of(&o.name))
+                    .unwrap_or_else(|| state.layout.primary_rect());
                 if let Some(p) = state.popups.iter_mut().find(|p| p.obj.id() == popup.id()) {
+                    let (rel, size) = super::positioner::resolve_constrained(
+                        p.spec,
+                        parent_size,
+                        parent_pos,
+                        usable,
+                    );
                     p.parent = layer_surf;
+                    p.rel = rel;
+                    p.size = size;
+                    // Tell the client where it actually landed —
+                    // toolkits use the configure position for
+                    // submenu chaining.
+                    p.obj.configure(rel.0, rel.1, size.0, size.1);
+                    tracing::info!(?rel, ?size, "layer popup re-resolved against real parent");
                 }
             }
             lsf::Request::AckConfigure { serial } => {

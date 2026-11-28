@@ -94,6 +94,7 @@ impl CompState {
                             buf: b,
                             wait: SyncWait::Tl(a),
                             rel,
+                            waited: 0,
                         },
                     );
                     (None, None)
@@ -127,6 +128,7 @@ impl CompState {
                         buf,
                         wait: SyncWait::Dma,
                         rel: None,
+                        waited: 0,
                     },
                 );
                 return (None, None);
@@ -170,7 +172,11 @@ impl CompState {
         }
         // Force a full texture upload — the deferred attach must
         // not inherit damage bookkeeping of the frame it missed.
-        data.upload_damage.lock().unwrap().2 = None;
+        {
+            let mut u = data.upload_damage.lock().unwrap();
+            u.2 = None;
+            u.3 = data.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+        }
         // The new pixels land next composite — mark the surface's
         // whole rect damaged in scene space.
         let (w, h) = self.surf_size(data);
@@ -222,6 +228,30 @@ impl CompState {
                 }
             };
             if !ready {
+                let waited = {
+                    let mut stash = sd.sync_stash.lock().unwrap();
+                    if let Some(st) = stash.as_mut() {
+                        st.waited += 1;
+                        st.waited
+                    } else {
+                        0
+                    }
+                };
+                // ~60 ticks ≈ 1 s at the frame timer — a fence
+                // quiet that long froze the surface already.
+                if waited == 60 || waited % 600 == 0 {
+                    let kind = match sd.sync_stash.lock().unwrap().as_ref().map(|s| &s.wait) {
+                        Some(SyncWait::Tl(_)) => "syncobj-timeline",
+                        Some(SyncWait::Dma) => "dmabuf-implicit",
+                        None => "?",
+                    };
+                    tracing::warn!(
+                        surf = ?surf.id(),
+                        kind,
+                        waited,
+                        "stashed attach still unsignaled — surface holds on old buffer"
+                    );
+                }
                 self.sync_waiters.push(surf);
                 continue;
             }

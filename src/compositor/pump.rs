@@ -24,16 +24,23 @@ pub fn pump(state: &mut CompState, listening: &ListeningSocket) -> anyhow::Resul
                     .map(|s| s.trim_end().to_string())
                     .unwrap_or_default();
                 let mut handle = state.display.as_ref().unwrap().handle();
-                if let Err(err) = handle.insert_client(
+                let inserted = handle.insert_client(
                     stream,
                     std::sync::Arc::new(CData {
                         pid,
                         comm: comm.clone(),
+                        // The main socket carries no sandbox
+                        // context — only security-context
+                        // listeners tag accepted clients.
+                        ctx: None,
                     }),
-                ) {
-                    warn!(?err, pid, "client insert failed");
-                } else {
-                    info!(pid, comm, "wayland client connected");
+                );
+                match inserted {
+                    Ok(cl) => {
+                        state.client_names.insert(cl.id(), comm.clone());
+                        info!(pid, comm, "wayland client connected");
+                    }
+                    Err(err) => warn!(?err, pid, "client insert failed"),
                 }
             }
             _ => break,

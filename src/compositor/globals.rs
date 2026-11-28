@@ -19,12 +19,12 @@ use wayland_server::{
 };
 
 use super::{
-    activation, alpha, bell, content_type, copy_capture, cursor_shape, data_control, decoration,
-    dialog, dmabuf, ext_data_control, ext_ftl, foreign, foreign_toplevel, fractional_scale, gamma,
-    gestures, idle_inhibit, idle_notify, input_inhibit, input_method, kbd_inhibit, layer, outpower,
-    output_mgmt, pointer_ext, present, primary_sel, screencopy, session_lock, spb, syncobj, tablet,
-    tearing, text_input, viewporter, virtual_input, vkeyboard, ws_ext, xdg_icon, xdg_output,
-    CompState,
+    activation, alpha, bell, commit_timing, content_type, copy_capture, cursor_shape, data_control,
+    decoration, dialog, dmabuf, ext_data_control, ext_ftl, fifo, foreign, foreign_toplevel,
+    fractional_scale, gamma, gestures, idle_inhibit, idle_notify, input_inhibit, input_method,
+    kbd_inhibit, layer, outpower, output_mgmt, pointer_ext, pointer_warp, present, primary_sel,
+    screencopy, security_context, session_lock, spb, syncobj, tablet, tearing, text_input,
+    viewporter, virtual_input, vkeyboard, ws_ext, xdg_icon, xdg_output, CompState,
 };
 
 impl CompState {
@@ -54,6 +54,15 @@ impl CompState {
         handle.create_global::<Self, gamma::ZwlrGammaControlManager, ()>(1, ());
         handle.create_global::<Self, input_inhibit::ZwlrInputInhibitManager, ()>(1, ());
         handle.create_global::<Self, present::WpPresentation, ()>(2, ());
+        // Frame pacing — fifo refresh constraints and commit
+        // timestamps, the modern mesa/gamescope pacing pair.
+        fifo::register(&handle);
+        commit_timing::register(&handle);
+        // Games warp the pointer to their anchor point.
+        pointer_warp::register(&handle);
+        // Sandbox security contexts — flatpak-style engines tag
+        // the clients accepted through their listening sockets.
+        handle.create_global::<Self, security_context::WpSecurityContextManager, ()>(1, ());
         // dmabuf v4 — tranche feedback carries the GPU's
         // main_device dev_t; XWayland's glamor init resolves
         // its GBM device from it. Without the hint (or the
@@ -130,6 +139,7 @@ impl CompState {
                 keyboards: Vec::new(),
                 serial: 1,
                 focus: None,
+                last_enter_serial: std::collections::HashMap::new(),
                 kbd_focus: None,
                 ptr_inside: false,
                 ptr_pos: (0.0, 0.0),
@@ -141,6 +151,7 @@ impl CompState {
                 cursor_surf: None,
                 cursor_hotspot: (0, 0),
                 cursor_img: None,
+                ssd_cursor: None,
                 cursor_gen: 0,
                 hw_cursor: std::collections::HashSet::new(),
                 sw_cursor: true,
@@ -244,6 +255,21 @@ impl CompState {
                 xwins: Default::default(),
                 x_display: None,
                 xwl_client: None,
+                client_names: Default::default(),
+                scanout_share: crate::scanout::new_share(),
+                session_leaders: Vec::new(),
+                commit_rates: Default::default(),
+                secctx_fds: Default::default(),
+                secctx_listeners: Vec::new(),
+                lease_dev: None,
+                lease_reqs: Default::default(),
+                lease_kills: Vec::new(),
+                lease_live: Vec::new(),
+                lease_conn_objs: Vec::new(),
+                settings_bus: None,
+                settings_bus_retried: false,
+                spatial_cfg: Default::default(),
+                spatial: Default::default(),
                 xreqs: Vec::new(),
             },
             sock,

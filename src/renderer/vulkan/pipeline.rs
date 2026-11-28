@@ -17,6 +17,11 @@ pub struct Pipe {
     pub ds_pool: vk::DescriptorPool,
     pub layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
+    /// The spatial pipeline — mvp+uv+tint push block (96B),
+    /// same render pass + descriptors. Draws bind this when the
+    /// output runs the spatial layout policy.
+    pub sp_layout: vk::PipelineLayout,
+    pub sp_pipeline: vk::Pipeline,
     pub sampler: vk::Sampler,
 }
 
@@ -182,6 +187,7 @@ impl Pipe {
             device.destroy_shader_module(fs_mod, None);
         }
 
+        let (sp_layout, sp_pipeline) = build_spatial(device, ds_layout, rp)?;
         let sampler = unsafe {
             device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -197,7 +203,105 @@ impl Pipe {
             ds_pool,
             layout,
             pipeline,
+            sp_layout,
+            sp_pipeline,
             sampler,
         })
     }
+}
+
+/// The spatial quad pipeline — identical fixed-function state to
+/// the 2D pipeline (cull NONE, premultiplied blend, dynamic
+/// viewport), differing only in shaders and the 96-byte push
+/// block (mat4 mvp + vec4 uv + vec4 tint, both stages).
+fn build_spatial(
+    device: &ash::Device,
+    ds_layout: vk::DescriptorSetLayout,
+    rp: vk::RenderPass,
+) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+    let pcr = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(96)];
+    let layouts = [ds_layout];
+    let layout = unsafe {
+        device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&layouts)
+                .push_constant_ranges(&pcr),
+            None,
+        )
+    }
+    .context("vkCreatePipelineLayout (spatial)")?;
+    let load = |spv: &[u8]| -> Result<vk::ShaderModule> {
+        let words: Vec<u32> = spv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        unsafe {
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                .context("vkCreateShaderModule")
+        }
+    };
+    let vs_mod = load(include_bytes!(concat!(env!("OUT_DIR"), "/spatial_vs.spv")))?;
+    let fs_mod = load(include_bytes!(concat!(env!("OUT_DIR"), "/spatial_fs.spv")))?;
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default();
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let pci = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .color_blend_state(&cb)
+        .dynamic_state(&ds)
+        .layout(layout)
+        .render_pass(rp)
+        .subpass(0)];
+    let pipeline = unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &pci, None)
+            .map_err(|(_, e)| e)
+    }
+    .context("vkCreateGraphicsPipelines (spatial)")?[0];
+    unsafe {
+        device.destroy_shader_module(vs_mod, None);
+        device.destroy_shader_module(fs_mod, None);
+    }
+    Ok((layout, pipeline))
 }

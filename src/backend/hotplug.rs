@@ -55,6 +55,10 @@ pub fn rescan(state: &mut CompState) {
         // that comes back on a later plug must not inherit a
         // stale front buffer.
         if let Some(i) = state.outputs.iter().position(|o| o.name == name) {
+            // Lease path first — the spec's revoke on connector
+            // removal needs the card handle while it's still
+            // reachable, plus `finished`/`removed` events out.
+            super::lease::conn_gone(state, u32::from(state.outputs[i].conn.handle()));
             let mut out = state.outputs.remove(i);
             if out.crtc_set {
                 let _ = out.card.set_crtc(out.crtc, None, (0, 0), &[], None);
@@ -131,11 +135,22 @@ pub fn rescan(state: &mut CompState) {
                     .copied()
                     .or(state.comp.cfg.default_policy)
                     .unwrap_or(state.comp.layout.policy),
+                // Capability fields land after the backend probe
+                // below — the literal defaults to no-VRR/off.
+                vrr_capable: false,
+                vrr: false,
             },
         );
         match super::render::Output::new(&mut state.session, &c.card, &c.name, (x, 0), &mut used) {
             Ok(o) => {
-                info!(output = %c.name, "monitor plugged in");
+                info!(output = %c.name, vrr = o.vrr_prop.is_some(), "monitor plugged in");
+                // The probed VRR property is the capability —
+                // mirror it into the layout so output-management
+                // validation and head.adaptive_sync see truth.
+                if let Some(lo) = state.comp.layout.outputs.get_mut(&c.name) {
+                    lo.vrr_capable = o.vrr_prop.is_some();
+                    lo.vrr = o.vrr_on;
+                }
                 state.outputs.push(o);
                 state.comp.output_added(&c.name);
             }

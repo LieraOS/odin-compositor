@@ -33,6 +33,7 @@ signal-hook = "0.3"
 slotmap = "1"
 ash = "0.38"
 wayland-protocols-misc = { version = "0.3.12", features = ["client", "server"] }
+zbus = "6.4"
 
 [package.metadata.deb]
 maintainer = "Jörg Schröder <projekt@lieraos.local>"
@@ -46,6 +47,7 @@ depends = "$auto"
 assets = [
     ["target/release/odin", "usr/bin/odin", "755"],
     ["session/startodin", "usr/bin/startodin", "755"],
+    ["session/odin-portals.conf", "usr/share/xdg-desktop-portal/odin-portals.conf", "644"],
 ]
 
 [profile.release]

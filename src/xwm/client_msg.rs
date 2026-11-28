@@ -27,6 +27,13 @@ pub fn handle(xwm: &mut Xwm, comp: &mut CompState, e: ClientMessageEvent) {
         // to be focused; e.window is the target.
         let sid = comp.xwins.get(&e.window).and_then(|x| x.surface_id);
         if let Some(surf) = surface_of(comp, sid) {
+            // Activation restores a minimized window first —
+            // raise/focus alone leaves it hidden while every
+            // switcher and taskbar reports the click as handled.
+            if let Some(sd) = surf.data::<SurfaceData>() {
+                sd.minimized
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             comp.raise(&surf);
             comp.set_kbd_focus(Some(surf));
             info!(win = e.window, "xwm: activate request honored");
@@ -99,20 +106,34 @@ pub fn handle(xwm: &mut Xwm, comp: &mut CompState, e: ClientMessageEvent) {
             }
         }
     } else if e.type_ == xwm.atoms.wm_change_state {
-        // ICCCM minimize: data32[0]==3 is IconicState —
-        // our minimized flag hides it like a wl window.
+        // ICCCM state change: data32[0]==3 is IconicState
+        // (minimize), 1 is NormalState (restore). Both map onto
+        // our minimized flag — a client asking for NormalState
+        // must come back exactly like a taskbar activate does.
         let d = e.data.as_data32();
-        if d[0] == 3 {
+        if d[0] == 3 || d[0] == 1 {
+            let minimize = d[0] == 3;
             let sid = comp.xwins.get(&e.window).and_then(|x| x.surface_id);
             if let Some(surf) = surface_of(comp, sid) {
                 if let Some(sd) = surf.data::<SurfaceData>() {
                     sd.minimized
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                        .store(minimize, std::sync::atomic::Ordering::SeqCst);
+                }
+                // A restored window also needs focus back where
+                // the taskbar left it — minimize already stole
+                // it to the next visible window.
+                if !minimize {
+                    comp.raise(&surf);
+                    comp.set_kbd_focus(Some(surf));
                 }
             }
             comp.damage_everything();
             comp.apply_layout();
-            info!(win = e.window, "xwm: window minimized");
+            info!(
+                win = e.window,
+                minimized = minimize,
+                "xwm: window state change"
+            );
         }
     } else if e.type_ == xwm.atoms.net_wm_state {
         // EWMH state request: data32 = action, atom1,
@@ -121,6 +142,33 @@ pub fn handle(xwm: &mut Xwm, comp: &mut CompState, e: ClientMessageEvent) {
         let [action, a1, a2, _, _] = d;
         let surf = surface_of(comp, comp.xwins.get(&e.window).and_then(|x| x.surface_id));
         for atom in [a1, a2] {
+            // _NET_WM_STATE_HIDDEN is our minimized flag — it
+            // lives on SurfaceData (state.rs), so the toggle
+            // resolves against that, not the xwin mirror.
+            if atom == xwm.atoms.net_wm_state_hidden {
+                let Some(sd) = surf.as_ref().and_then(|s| s.data::<SurfaceData>()) else {
+                    continue;
+                };
+                let cur = sd.minimized.load(std::sync::atomic::Ordering::SeqCst);
+                let on = match action {
+                    1 => true,
+                    2 => !cur,
+                    _ => false,
+                };
+                sd.minimized.store(on, std::sync::atomic::Ordering::SeqCst);
+                if !on {
+                    // Un-hide restores focus like every other
+                    // activation path — the window was raised
+                    // when it left, it comes back on top.
+                    if let Some(s) = &surf {
+                        comp.raise(s);
+                        comp.set_kbd_focus(Some(s.clone()));
+                    }
+                }
+                comp.damage_everything();
+                comp.apply_layout();
+                continue;
+            }
             let kind = if atom == xwm.atoms.net_wm_state_fullscreen {
                 Some(super::state::XState::Fullscreen)
             } else if atom == xwm.atoms.net_wm_state_max_vert

@@ -197,12 +197,57 @@ pub struct SurfaceData {
     /// different buffer resets the accumulation. `None` rects
     /// force a full upload (undamaged attach, viewport active,
     /// or rect overflow); `Some` patches only changed rows.
+    /// Fourth field: the commit generation at which the current
+    /// rect accumulation STARTED. A renderer may patch its
+    /// texture only when its cached generation is newer than
+    /// this — anything older misses commits the accumulation
+    /// no longer covers (another output's render consumed and
+    /// cleared them) and must take the full-upload path. This
+    /// is what makes the shared damage state safe for
+    /// per-backend texture caches: clearing is a performance
+    /// decision, never a correctness one.
     pub upload_damage: std::sync::Mutex<(
         u64,
         Option<wayland_server::backend::ObjectId>,
         Option<Vec<(i32, i32, i32, i32)>>,
+        u64,
     )>,
-    /// wl_surface.set_input_region — the surface-local rect
+    /// wp_fifo_v1 — the fifo object bound to this surface (at
+    /// most one; a second get_fifo is a protocol error). Kept
+    /// for surface_destroyed error posting.
+    pub fifo_obj: std::sync::Mutex<
+        Option<wayland_protocols::wp::fifo::v1::server::wp_fifo_v1::WpFifoV1>,
+    >,
+    /// wp_fifo_v1 double-buffered request state — (set_barrier,
+    /// wait_barrier) as requested since the last commit. Applies
+    /// atomically with the commit like every other pending state.
+    pub fifo_pend: std::sync::Mutex<(bool, bool)>,
+    /// The applied fifo_barrier condition — set when a commit
+    /// carrying set_barrier latches, cleared at the first
+    /// latching deadline (present) after it. While present, a
+    /// commit carrying wait_barrier is not ready.
+    pub fifo_barrier: std::sync::atomic::AtomicBool,
+    /// An attach held back by the fifo barrier — lands the
+    /// first present after the barrier clears. Same landing
+    /// discipline as the sync fence stash.
+    pub fifo_stash: std::sync::Mutex<Option<(wl_buffer::WlBuffer, bool)>>,
+    /// wp_commit_timing_v1 — the timer object bound to this
+    /// surface (at most one).
+    pub ct_obj: std::sync::Mutex<
+        Option<wayland_protocols::wp::commit_timing::v1::server::wp_commit_timer_v1::WpCommitTimerV1>,
+    >,
+    /// wp_commit_timing_v1 double-buffered timestamp — set once
+    /// per commit (a second set before commit is a protocol
+    /// error). (seconds, nanoseconds) in the compositor's
+    /// presentation clock; applies to the next commit.
+    pub ct_pend: std::sync::Mutex<Option<(u64, u32)>>,
+    /// The timestamp constraint of the currently shown content
+    /// update — the present must not happen before it.
+    pub ct_shown: std::sync::Mutex<Option<(u64, u32)>>,
+    /// An attach held back by a future commit-timing timestamp
+    /// — lands once the clock passes it.
+    pub ct_stash: std::sync::Mutex<Option<(wl_buffer::WlBuffer, u64, u32)>>,
+        /// wl_surface.set_input_region — the surface-local rect
     /// union that receives pointer input. `None` = the whole
     /// surface (protocol default); `Some(vec![])` = explicitly
     /// input-transparent. Honored in hit-testing — XWayland

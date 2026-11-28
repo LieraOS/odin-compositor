@@ -1,0 +1,12 @@
+Package: odin
+Version: 0.0.9-11
+Architecture: amd64
+Section: x11
+Priority: optional
+Maintainer: Jörg Schröder <projekt@lieraos.local>
+Depends: libc6 (>= 2.39), libinput10 (>= 1.19.1), libseat1 (>= 0.5.0), libudev1 (>= 183), libwayland-server0 (>= 1.14.91), libxkbcommon0 (>= 0.5.0)
+Description: Odin — a standalone Wayland compositor written in Rust
+ Odin is a wlroots/Smithay-free Wayland compositor talking to
+ DRM/KMS, libinput and Vulkan directly: layer shell, xdg shell,
+ XWayland, direct scanout, dmabuf zero-copy and protocol-level
+ frame pacing (wp_fifo_v1, wp_commit_timing_v1).

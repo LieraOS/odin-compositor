@@ -147,6 +147,11 @@ pub struct SyncStash {
     pub buf: wl_buffer::WlBuffer,
     pub wait: SyncWait,
     pub rel: Option<SyncPoint>,
+    /// Frame ticks this stash sat unsignaled — a wedge here
+    /// freezes the surface on its last applied buffer while
+    /// every other client keeps presenting, so staleness is
+    /// logged instead of silently starving the window.
+    pub waited: u32,
 }
 
 /// Manager dispatch — object factory for timelines and the

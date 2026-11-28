@@ -37,6 +37,12 @@ impl CompState {
         if self.session_locked() {
             return self.hit_lock(x, y);
         }
+        // Spatial output under the pointer — the window tier
+        // (toplevels + their popups) is picked by unprojecting
+        // the pointer through the camera instead of walking
+        // stale 2D rects. Chrome layers and X11 menus stay on
+        // the HUD plane and hit-test normally.
+        let spatial_here = self.spatial_at(x, y);
         // X11 override-redirect surfaces sit on top of the whole
         // scene — menus must be hit before any xdg popup below.
         for s in self.xpopups.iter().rev() {
@@ -57,32 +63,37 @@ impl CompState {
                 return Some((s.clone(), x - px as f64, y - py as f64));
             }
         }
-        for p in self.popups.iter().rev() {
-            // A held input inhibitor turns foreign surfaces into
-            // input-ghosts — they must not even be found here.
-            if !self.input_allowed(p.surf.client().as_ref()) {
-                continue;
-            }
-            // Popups of a hidden-workspace parent can't be hit.
-            if !self.ws_visible(&p.parent) {
-                continue;
-            }
-            let parent_pos = p
-                .parent
-                .data::<SurfaceData>()
-                .map(|sd| *sd.pos.lock().unwrap())
-                .unwrap_or((0, 0));
-            let px = parent_pos.0 + p.rel.0;
-            let py = parent_pos.1 + p.rel.1;
-            if x >= px as f64
-                && x < (px + p.size.0) as f64
-                && y >= py as f64
-                && y < (py + p.size.1) as f64
-                && p.surf
+        // xdg popups on a spatial output live on their parent's
+        // billboard — their 2D rects are meaningless there, the
+        // ray pick owns them. This loop only runs on 2D outputs.
+        if !spatial_here {
+            for p in self.popups.iter().rev() {
+                // A held input inhibitor turns foreign surfaces
+                // into input-ghosts — they must not be found.
+                if !self.input_allowed(p.surf.client().as_ref()) {
+                    continue;
+                }
+                // Popups of a hidden-workspace parent can't be hit.
+                if !self.ws_visible(&p.parent) {
+                    continue;
+                }
+                let parent_pos = p
+                    .parent
                     .data::<SurfaceData>()
-                    .is_some_and(|sd| Self::in_region(sd, x - px as f64, y - py as f64))
-            {
-                return Some((p.surf.clone(), x - px as f64, y - py as f64));
+                    .map(|sd| *sd.pos.lock().unwrap())
+                    .unwrap_or((0, 0));
+                let px = parent_pos.0 + p.rel.0;
+                let py = parent_pos.1 + p.rel.1;
+                if x >= px as f64
+                    && x < (px + p.size.0) as f64
+                    && y >= py as f64
+                    && y < (py + p.size.1) as f64
+                    && p.surf
+                        .data::<SurfaceData>()
+                        .is_some_and(|sd| Self::in_region(sd, x - px as f64, y - py as f64))
+                {
+                    return Some((p.surf.clone(), x - px as f64, y - py as f64));
+                }
             }
         }
         // Layers above toplevels hit first — notifications and
@@ -96,6 +107,22 @@ impl CompState {
             ],
         ) {
             return Some(r);
+        }
+        // Spatial output — the ray pick covers toplevels AND
+        // their popups in scene order; a miss falls straight
+        // through to bottom/background layers since the stale
+        // 2D rects below must never win a click.
+        if spatial_here {
+            return self.spatial_pick(x, y).or_else(|| {
+                self.hit_layer(
+                    x,
+                    y,
+                    &[
+                        super::layer::LayerKind::Bottom,
+                        super::layer::LayerKind::Background,
+                    ],
+                )
+            });
         }
         for s in self.order.iter().rev() {
             // Hidden-workspace windows are click-through ghosts.

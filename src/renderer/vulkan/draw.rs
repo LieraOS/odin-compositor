@@ -24,6 +24,65 @@ pub(super) struct Draw {
     /// wp_alpha_modifier multiplier — pushed to the fragment
     /// stage at offset 32 of the push-constant block.
     pub(super) alpha: f32,
+    /// Spatial payload — when set, this draw goes through the
+    /// spatial pipeline: (mvp, tint, ord) where ord is the
+    /// painter index (far→near) the scene generator assigned.
+    pub(super) sp: Option<([f32; 16], [f32; 4], u32)>,
+}
+
+/// What the draw's quad means in output space — the 2D path
+/// carries a global rect, the spatial path a ready projection
+/// plus the tint and painter index.
+pub(super) enum Geo {
+    /// Global scene rect — ndc gets computed per output.
+    Ndc { px: i32, py: i32, dw: i32, dh: i32 },
+    /// Projected unit quad — the spatial scene's mvp + tint +
+    /// painter order.
+    Spatial {
+        mvp: [f32; 16],
+        tint: [f32; 4],
+        ord: u32,
+    },
+}
+
+/// Push the finished draw — the two paths share every upload
+/// step and differ only in the payload they carry.
+fn push_draw(
+    draws: &mut Vec<Draw>,
+    spec: &OutputSpec,
+    geo: &Geo,
+    ds: vk::DescriptorSet,
+    uv: [f32; 4],
+    alpha: f32,
+) {
+    match geo {
+        Geo::Ndc { px, py, dw, dh } => {
+            // Global coords → output-local → clip space. NDC y
+            // runs bottom→top on this driver stack — verified by
+            // the half-screen selftest. Window top maps to +1.
+            let (w, h) = (spec.w as f32, spec.h as f32);
+            let x0 = (*px - spec.ox) as f32 / w * 2.0 - 1.0;
+            let y0 = 1.0 - (*py - spec.oy) as f32 / h * 2.0;
+            let x1 = (*px + *dw - spec.ox) as f32 / w * 2.0 - 1.0;
+            let y1 = 1.0 - (*py + *dh - spec.oy) as f32 / h * 2.0;
+            draws.push(Draw {
+                ds,
+                ndc: [x0, y0, x1, y1],
+                uv,
+                alpha,
+                sp: None,
+            });
+        }
+        Geo::Spatial { mvp, tint, ord } => {
+            draws.push(Draw {
+                ds,
+                ndc: [0.0; 4],
+                uv,
+                alpha: 0.0,
+                sp: Some((*mvp, *tint, *ord)),
+            });
+        }
+    }
 }
 
 /// Queue one texture-backed quad: upload into the wl_buffer
@@ -54,16 +113,22 @@ pub(super) fn queue_draw(
     stride: usize,
     sw: i32,
     sh: i32,
-    px: i32,
-    py: i32,
-    dw: i32,
-    dh: i32,
+    geo: &Geo,
     uv: [f32; 4],
     alpha: f32,
     // Buffer-space damage of this commit — `Some` lets a
     // dimension-matching cached texture patch only the changed
     // rows instead of a full re-upload. `None` = full upload.
     damage: Option<&[(i32, i32, i32, i32)]>,
+    // The commit generation the damage accumulation started at.
+    // The patch is valid for THIS backend's cache only when the
+    // cached texture's generation is not older than that start —
+    // otherwise commits another output consumed and cleared are
+    // missing from the rects, and a patch would bake stale
+    // pixels into the texture. Damage state is shared across
+    // outputs while texture caches are per-backend, so this
+    // check is the correctness boundary.
+    dmg_since: u64,
     // DMA staging — `Some` uploads through
     // `vkCmdCopyBufferToImage` into OPTIMAL/VRAM textures,
     // `None` keeps the memcpy-into-linear fallback.
@@ -134,17 +199,7 @@ pub(super) fn queue_draw(
             }
             if let Some(it) = imp.get(&buf_id) {
                 let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, it.tex.view)?;
-                let (w, h) = (spec.w as f32, spec.h as f32);
-                let x0 = (px - spec.ox) as f32 / w * 2.0 - 1.0;
-                let y0 = 1.0 - (py - spec.oy) as f32 / h * 2.0;
-                let x1 = (px + dw - spec.ox) as f32 / w * 2.0 - 1.0;
-                let y1 = 1.0 - (py + dh - spec.oy) as f32 / h * 2.0;
-                draws.push(Draw {
-                    ds,
-                    ndc: [x0, y0, x1, y1],
-                    uv,
-                    alpha,
-                });
+                push_draw(draws, spec, geo, ds, uv, alpha);
                 return Ok(());
             }
             // Import refused → drop into the mmap'd path below.
@@ -166,7 +221,7 @@ pub(super) fn queue_draw(
             let can_patch = damage.is_some()
                 && tex_cache
                     .get(&surf_key)
-                    .is_some_and(|(_, t)| t.w == sw as u32 && t.h == sh as u32);
+                    .is_some_and(|(g, t)| *g >= dmg_since && t.w == sw as u32 && t.h == sh as u32);
             if can_patch {
                 let (g, tex) = tex_cache.get_mut(&surf_key).unwrap();
                 // A device-local texture has no host pointer —
@@ -208,21 +263,7 @@ pub(super) fn queue_draw(
         }
         let tex = &tex_cache[&surf_key].1;
         let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, tex.view)?;
-        // Global coords → output-local → clip space.
-        let (w, h) = (spec.w as f32, spec.h as f32);
-        let x0 = (px - spec.ox) as f32 / w * 2.0 - 1.0;
-        // NDC y runs bottom→top on this driver stack —
-        // verified by the half-screen selftest. Window top
-        // maps to +1.
-        let y0 = 1.0 - (py - spec.oy) as f32 / h * 2.0;
-        let x1 = (px + dw - spec.ox) as f32 / w * 2.0 - 1.0;
-        let y1 = 1.0 - (py + dh - spec.oy) as f32 / h * 2.0;
-        draws.push(Draw {
-            ds,
-            ndc: [x0, y0, x1, y1],
-            uv,
-            alpha,
-        });
+        push_draw(draws, spec, geo, ds, uv, alpha);
         Ok(())
     }
 }
@@ -268,6 +309,36 @@ pub(super) fn queue_fill(
         ndc: [x0, y0, x1, y1],
         uv: [0.0, 0.0, 1.0, 1.0],
         alpha: 1.0,
+        sp: None,
+    });
+    Ok(())
+}
+
+/// Queue one spatial solid quad — grid/floor geometry rides a
+/// shared 1×1 white texture so `texel * tint` is the colour
+/// (same trick as queue_fill, spatial push layout instead).
+pub(super) fn queue_spatial_solid(
+    ctx: &context::VkContext,
+    pipe: &super::pipeline::Pipe,
+    ds_pool: vk::DescriptorPool,
+    fills: &mut std::collections::HashMap<u32, Tex>,
+    mvp: [f32; 16],
+    tint: [f32; 4],
+    ord: u32,
+    draws: &mut Vec<Draw>,
+) -> Result<()> {
+    let key = u32::from_le_bytes([255, 255, 255, 255]);
+    if let std::collections::hash_map::Entry::Vacant(e) = fills.entry(key) {
+        e.insert(upload::upload_once(ctx, 1, 1, &[255, 255, 255, 255])?);
+    }
+    let tex = &fills[&key];
+    let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, tex.view)?;
+    draws.push(Draw {
+        ds,
+        ndc: [0.0; 4],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        alpha: 0.0,
+        sp: Some((mvp, tint, ord)),
     });
     Ok(())
 }

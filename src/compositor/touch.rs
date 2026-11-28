@@ -72,6 +72,11 @@ impl CompState {
         if self.touch_pts.contains_key(&slot) {
             self.touch_up(slot);
         }
+        // Second finger on a spatial output arms the camera
+        // gesture — client touches release via cancel inside.
+        if self.spatial_gesture_arm(slot, gx, gy) {
+            return;
+        }
         let Some((surf, sx, sy)) = self.hit(gx, gy) else {
             return;
         };
@@ -101,6 +106,9 @@ impl CompState {
     /// A touch-armed move/resize grab eats the motion instead —
     /// the same rule pointer grabs apply.
     pub fn touch_motion(&mut self, slot: i32, gx: f64, gy: f64) {
+        if self.spatial_gesture_motion(slot, gx, gy) {
+            return;
+        }
         if self.grab.as_ref().is_some_and(|g| g.touch == Some(slot)) {
             self.grab_motion(gx, gy);
             return;
@@ -122,6 +130,12 @@ impl CompState {
     /// Finger lifted — up, then the slot frees. Frame is sent
     /// by the caller's touch_frame after the event batch.
     pub fn touch_up(&mut self, slot: i32) {
+        // A gesture-driving finger lifting ends camera control —
+        // gesture slots never armed client points, so this
+        // returns before the normal release path.
+        if self.spatial_gesture_release(slot) {
+            return;
+        }
         // A touch-armed move/resize grab releases on the finger
         // lift — the pointer never sends a button release for it.
         if self.grab.as_ref().is_some_and(|g| g.touch == Some(slot)) {
@@ -150,6 +164,9 @@ impl CompState {
     /// Everything cancelled — compositor or libinput break.
     /// Every client holding a live point gets cancel+frame.
     pub fn touch_cancel(&mut self) {
+        // A running spatial gesture dies with the batch — its
+        // slots never armed client points, so nothing releases.
+        self.spatial.gesture = None;
         if self.touch_pts.is_empty() {
             return;
         }

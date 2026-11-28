@@ -197,7 +197,21 @@ pub fn tick(tick: u64, comp: &mut Option<CompState>, frame: *mut u8, w: u32, h: 
         }
         620 => {
             dump_ppm(frame, w, h, "nested-test.ppm");
-            info!("nested self-test: frame dumped — exiting");
+            // Spatial leg — the third layout policy renders the
+            // street scene through the CPU rasterizer. The dump
+            // must show sky + grid + billboard quads, proving
+            // scene build, projection and rasterizer end-to-end.
+            if let Some(c) = comp.as_mut() {
+                if let Some(out) = c.layout.outputs.get_mut("NESTED-1") {
+                    out.policy = crate::wm::LayoutPolicy::Spatial;
+                }
+                c.apply_layout();
+                c.damage_everything();
+            }
+        }
+        640 => {
+            dump_ppm(frame, w, h, "nested-test-spatial.ppm");
+            info!("nested self-test: spatial frame dumped — exiting");
             std::process::exit(0);
         }
         _ => {}

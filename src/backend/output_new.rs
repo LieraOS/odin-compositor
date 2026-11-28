@@ -28,6 +28,15 @@ impl Output {
     ) -> Result<Self> {
         let device = session.open_device(card_path)?;
         let card = Card(device);
+        // The card fd feeds receive_events on the frame tick —
+        // it must never block the loop on an empty event queue.
+        if let Ok(fl) = nix::fcntl::fcntl(card.as_fd(), nix::fcntl::FcntlArg::F_GETFL) {
+            let fl = nix::fcntl::OFlag::from_bits_truncate(fl);
+            let _ = nix::fcntl::fcntl(
+                card.as_fd(),
+                nix::fcntl::FcntlArg::F_SETFL(fl | nix::fcntl::OFlag::O_NONBLOCK),
+            );
+        }
         // The seat may have handed us the fd while the previous
         // display server still held DRM master — claim it now that
         // the VT switch revoked theirs. EINVAL inside set_master
@@ -110,12 +119,16 @@ impl Output {
                 ox: origin.0,
                 oy: origin.1,
                 name: conn_name.to_string(),
+                spatial: false,
             },
         );
         // Atomic-KMS capability probe — reads what VRR/HDR/fence
         // plumbing the driver exposes; groundwork for the atomic
-        // commit path, logged once per output.
-        super::drm::probe_atomic(&card, &conn, crtc, conn_name);
+        // commit path, logged once per output. The VRR_ENABLED
+        // handle it returns is the adaptive-sync capability —
+        // drivers without it (nvidia blob) get None and the
+        // feature stays refused end-to-end.
+        let vrr_prop = super::drm::probe_atomic(&card, &conn, crtc, conn_name);
         Ok(Self {
             card,
             conn,
@@ -126,10 +139,13 @@ impl Output {
             dumb: None,
             fb: None,
             last_fb: None,
+            presented_seq: 0,
+            flip_pending: None,
             crtc_set: false,
             backend,
             needs_dirtyfb,
             master_denials: 0,
+            flip_denials: 0,
             fatal: false,
             render_errors: 0,
             pending_damage: std::collections::VecDeque::new(),
@@ -142,11 +158,15 @@ impl Output {
             scan_tried: false,
             scan_dbs: Vec::new(),
             scan_maps: Vec::new(),
+            scanout_share: None,
             flipped_parity: None,
             direct_fbs: Vec::new(),
             direct_buf: None,
             direct_dead: false,
             dump_done: 0,
+            vrr_prop,
+            vrr_on: false,
+            leased: false,
         })
     }
 }

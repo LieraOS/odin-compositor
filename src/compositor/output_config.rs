@@ -63,9 +63,11 @@ fn validate(state: &CompState, cfg: &CfgData) -> Result<(), ()> {
                 return Err(());
             }
         }
-        // VRR plumbing is probed but not wired to commits —
-        // same honesty: refused, not silently dropped.
-        if rec.adaptive_sync == Some(true) {
+        // Adaptive sync is honoured exactly where the driver
+        // exposes the VRR_ENABLED connector property — absent
+        // (nvidia blob) the request is refused, never silently
+        // dropped.
+        if rec.adaptive_sync == Some(true) && !out.vrr_capable {
             return Err(());
         }
         match (rec.enabled, enabled.iter().any(|n| n == name)) {
@@ -123,6 +125,15 @@ fn commit(state: &mut CompState, cfg: &CfgData) {
         }
         if let Some(s) = rec.scale {
             out.scale = s;
+        }
+        if let Some(on) = rec.adaptive_sync {
+            if out.vrr != on {
+                out.vrr = on;
+                state.pending_outops.push(OutOp::AdaptiveSync {
+                    name: name.clone(),
+                    on,
+                });
+            }
         }
         info!(output = %name, enabled = rec.enabled,
               pos = ?rec.pos, mode = ?rec.mode,

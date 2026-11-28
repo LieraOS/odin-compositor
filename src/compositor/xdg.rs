@@ -9,91 +9,11 @@
 //! at a positioner-computed offset; they live in `state.popups`,
 //! draw above all toplevels and dismiss on outside click.
 
-use wayland_protocols::xdg::shell::server::{xdg_positioner, xdg_toplevel};
+use wayland_protocols::xdg::shell::server::xdg_toplevel;
 use wayland_server::protocol::wl_surface;
 use wayland_server::Resource;
 
 use super::{CompState, SurfaceData};
-
-/// Positioner state — the client fills this before get_popup;
-/// at popup creation we resolve it to a parent-relative offset.
-/// Anchor/Gravity have no Default impl upstream, hence manual.
-pub(crate) struct Positioner {
-    pub size: std::sync::Mutex<(i32, i32)>,
-    pub anchor_rect: std::sync::Mutex<(i32, i32, i32, i32)>,
-    pub anchor: std::sync::Mutex<xdg_positioner::Anchor>,
-    pub gravity: std::sync::Mutex<xdg_positioner::Gravity>,
-    pub offset: std::sync::Mutex<(i32, i32)>,
-}
-
-impl Default for Positioner {
-    fn default() -> Self {
-        Self {
-            size: Default::default(),
-            anchor_rect: Default::default(),
-            anchor: std::sync::Mutex::new(xdg_positioner::Anchor::None),
-            gravity: std::sync::Mutex::new(xdg_positioner::Gravity::None),
-            offset: Default::default(),
-        }
-    }
-}
-
-/// Resolve a positioner to a popup offset relative to the parent's
-/// surface-local origin + the popup's size.
-///
-/// Anchor semantics (xdg-shell): the anchor edge/point of the
-/// anchor_rect is where the popup's gravity-opposite edge lands.
-/// We implement the common cases (None, corner + edge anchors,
-/// flipped gravity) — the same subset every toolbox menu uses.
-pub(crate) fn resolve(p: &Positioner, parent_size: (i32, i32)) -> ((i32, i32), (i32, i32)) {
-    let (w, h) = *p.size.lock().unwrap();
-    let (rx, ry, rw, rh) = *p.anchor_rect.lock().unwrap();
-    // Default anchor rect: the whole parent surface.
-    let (rx, ry, rw, rh) = if rw == 0 && rh == 0 {
-        (0, 0, parent_size.0, parent_size.1)
-    } else {
-        (rx, ry, rw, rh)
-    };
-    let anchor = *p.anchor.lock().unwrap();
-    use xdg_positioner::Anchor as A;
-    // Point on the anchor rect the popup attaches to.
-    let (ax, ay) = match anchor {
-        A::Top | A::TopLeft | A::TopRight => (anchor_x(anchor, rx, rw), ry),
-        A::Bottom | A::BottomLeft | A::BottomRight => (anchor_x(anchor, rx, rw), ry + rh),
-        A::Left | A::Right => (anchor_x(anchor, rx, rw), ry + rh / 2),
-        _ => (rx + rw / 2, ry + rh / 2),
-    };
-    let (ox, oy) = *p.offset.lock().unwrap();
-    let gravity = *p.gravity.lock().unwrap();
-    use xdg_positioner::Gravity as G;
-    // Which corner of the popup sits on the anchor point —
-    // gravity pulls the popup away from it.
-    let (px, py) = match gravity {
-        G::Bottom | G::BottomLeft | G::BottomRight => (ax - gravity_dx(gravity, w), ay),
-        G::Top | G::TopLeft | G::TopRight => (ax - gravity_dx(gravity, w), ay - h),
-        G::Left | G::Right => (ax - gravity_dx(gravity, w), ay - h / 2),
-        _ => (ax - w / 2, ay - h / 2),
-    };
-    ((px + ox, py + oy), (w, h))
-}
-
-fn anchor_x(a: xdg_positioner::Anchor, rx: i32, rw: i32) -> i32 {
-    use xdg_positioner::Anchor as A;
-    match a {
-        A::TopLeft | A::BottomLeft | A::Left => rx,
-        A::TopRight | A::BottomRight | A::Right => rx + rw,
-        _ => rx + rw / 2,
-    }
-}
-
-fn gravity_dx(g: xdg_positioner::Gravity, w: i32) -> i32 {
-    use xdg_positioner::Gravity as G;
-    match g {
-        G::TopLeft | G::BottomLeft | G::Left => 0,
-        G::TopRight | G::BottomRight | G::Right => w,
-        _ => w / 2,
-    }
-}
 
 /// Re-send configure to a toplevel with its state set — used for
 /// activated-on-focus, maximize/fullscreen and interactive resize.

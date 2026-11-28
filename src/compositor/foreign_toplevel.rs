@@ -235,6 +235,12 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, wl_surface::WlSurface> for CompState 
             fth::Request::Activate { .. } => {
                 // Same as a click on the window: raise + keyboard
                 // focus; the Activated state mirrors out below.
+                // A minimized window must come back first —
+                // raise/focus alone leaves it hidden while the
+                // taskbar entry stays clickable (same fix
+                // activate_with_token applies).
+                sd.minimized
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 state.raise(&surf);
                 state.set_kbd_focus(Some(surf.clone()));
             }

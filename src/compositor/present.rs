@@ -129,6 +129,9 @@ impl CompState {
 
 impl CompState {
     pub fn frame_done(&mut self, out_name: &str) {
+        // The present IS the latching deadline — fifo barriers
+        // clear and pacing-held attaches land here.
+        self.pacing_tick();
         self.present_feedback(out_name);
         // Deferred buffer release — two presented frames of
         // delay so the last frame still scanning an old dmabuf

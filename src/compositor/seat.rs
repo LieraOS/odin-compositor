@@ -128,7 +128,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CompState {
                 .as_ref()
                 .is_none_or(|f| !state.client_matches(f, Some(client.clone())))
             {
+                static DENIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = DENIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 5 || n % 60 == 0 {
+                    tracing::warn!(
+                        caller = %state.client_name(Some(client)),
+                        focus = %state.client_name(state.focus.as_ref().and_then(|f| f.client()).as_ref()),
+                        "wl_pointer.set_cursor denied — pointer not over a surface of this client"
+                    );
+                }
                 return;
+            }
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 40 {
+                tracing::info!(
+                    caller = %state.client_name(Some(client)),
+                    surf = surface.is_some(),
+                    n,
+                    "set_cursor accepted"
+                );
             }
             if let Some(surf) = &surface {
                 if let Some(sd) = surf.data::<SurfaceData>() {
@@ -151,6 +170,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CompState {
             // Last request wins — an explicit cursor surface
             // overrides a previously set wp_cursor_shape image.
             state.cursor_img = None;
+            // The client claimed the pointer — chrome hover
+            // ownership ends here.
+            state.ssd_cursor = None;
             // Hardware cursor planes re-upload on the bump.
             state.cursor_gen += 1;
         }

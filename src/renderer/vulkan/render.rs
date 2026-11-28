@@ -4,7 +4,7 @@
 //! Frame path — upload, draw, readback, retire. Split from
 //! `mod.rs` to keep the module index under the file-size rule.
 
-use super::draw::{queue_draw, queue_fill, Draw};
+use super::draw::{queue_draw, queue_fill, queue_spatial_solid, Draw, Geo};
 use super::target::Tex;
 use super::{scanout, upload, Backend, OutputSpec, VulkanBackend};
 use anyhow::Result;
@@ -171,7 +171,13 @@ impl Backend for VulkanBackend {
         // it eats the full timeout → forced CPU demotion).
         // Candidates: not CRTC-scanned or flip-pending (blocked
         // bitmask) and not the just-retired parity whose pixels
-        // present this frame.
+        // present this frame. The staged parity rides in the
+        // blocked bitmask (Output side) — transiently, only while
+        // its flip waits out a pending one. A permanent exclusion
+        // here (always skipping `last_out`) starves the candidate
+        // set: blocked(2) + retired + permanent = all three
+        // parities gone, every render collapses into the n==0
+        // re-present fallback and client uploads stop entirely.
         let mut candidates = [usize::MAX; super::PARITIES];
         let mut n = 0;
         for i in 0..super::PARITIES {
@@ -267,6 +273,19 @@ impl Backend for VulkanBackend {
         // DMA staging handle for this parity — `None` when the
         // linear fallback is active (env switch or alloc fail).
         let mut staging = self.staging.get_mut(self.cur);
+        // Spatial layout — the 3D street scene rebuilds toplevels
+        // and their popups as billboards on a floor grid. Every
+        // spatial item carries painter-order `ord` so the draw
+        // pass can submit it depth-sorted before the 2D HUD.
+        let sp_scene = if spec.spatial && !comp.session_locked() {
+            Some(crate::compositor::spatial::scene::build(
+                comp,
+                spec.w as f32,
+                spec.h as f32,
+            ))
+        } else {
+            None
+        };
         // Surfaces in stacking order — the shared scene() list:
         // layers below/above windows, popups, session-lock gating
         // and minimize/workspace visibility are already applied.
@@ -277,6 +296,11 @@ impl Backend for VulkanBackend {
             let (item_surf, item_x, item_y) = match item {
                 crate::compositor::render::SceneItem::Surf { surf, x, y } => (surf, x, y),
                 crate::compositor::render::SceneItem::Fill { x, y, w, h, rgba } => {
+                    // SSD chrome quads have no spatial meaning —
+                    // window frames don't exist on the street.
+                    if sp_scene.is_some() {
+                        continue;
+                    }
                     queue_fill(
                         &self.ctx,
                         &self.pipe,
@@ -299,6 +323,24 @@ impl Backend for VulkanBackend {
             // Cursor-role surfaces are drawn by the pointer path,
             // never as scene elements.
             if sd.is_cursor.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            // Spatial slot lookup — surfaces mapped into the 3D
+            // scene draw as billboards; the wallpaper layer is
+            // replaced by the sky+floor geometry entirely.
+            let sp_slot = sp_scene
+                .as_ref()
+                .and_then(|s| s.by_surf.get(&item_surf.id()))
+                .map(|&ix| {
+                    let it = &sp_scene.as_ref().unwrap().items[ix];
+                    (it.mvp, it.tint, ix as u32)
+                });
+            if sp_scene.is_some()
+                && sp_slot.is_none()
+                && comp.layers.iter().any(|l| {
+                    l.kind == crate::compositor::layer::LayerKind::Background && l.surf == item_surf
+                })
+            {
                 continue;
             }
             let (src, stride, bw, bh, buf_id, dma) = {
@@ -366,13 +408,6 @@ impl Backend for VulkanBackend {
             // accumulates on a clean base, and a commit racing
             // this read can't tear because its rects cover the
             // buffer we then upload in full anyway.
-            let gen = sd.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
-            let upload_dmg = {
-                let mut u = sd.upload_damage.lock().unwrap();
-                let rects = if u.0 == gen { u.2.clone() } else { None };
-                u.2 = Some(Vec::new());
-                rects
-            };
             // wp_viewporter — committed crop+scale: the src rect
             // becomes the uv window, the dst size the quad extent.
             let vp = *sd.vp.lock().unwrap();
@@ -390,13 +425,31 @@ impl Backend for VulkanBackend {
             // (a 9 MB window costs ~18 MB of DMA per frame across
             // two monitors). Textures evict lazily, so a surface
             // sliding back onscreen just re-uploads once.
-            if item_x + dw <= spec.ox
-                || item_y + dh <= spec.oy
-                || item_x >= spec.ox + spec.w as i32
-                || item_y >= spec.oy + spec.h as i32
+            // Spatial billboards never clip — their 2D position
+            // is meaningless inside the 3D scene.
+            if sp_slot.is_none()
+                && (item_x + dw <= spec.ox
+                    || item_y + dh <= spec.oy
+                    || item_x >= spec.ox + spec.w as i32
+                    || item_y >= spec.oy + spec.h as i32)
             {
                 continue;
             }
+            // Upload-damage consumption happens ONLY here, past
+            // the visibility skip: an output that never paints
+            // this surface must not clear damage the painting
+            // output's texture cache still needs — the observed
+            // "terminal frozen on the second monitor" starvation,
+            // where the first output's constant renders ate every
+            // commit's damage before the second output uploaded.
+            let gen = sd.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let (upload_dmg, dmg_since) = {
+                let mut u = sd.upload_damage.lock().unwrap();
+                let rects = if u.0 == gen { u.2.clone() } else { None };
+                let since = u.3;
+                u.2 = Some(Vec::new());
+                (rects, since)
+            };
             queue_draw(
                 &self.ctx,
                 &self.pipe,
@@ -414,14 +467,20 @@ impl Backend for VulkanBackend {
                 stride,
                 bw,
                 bh,
-                item_x,
-                item_y,
-                dw,
-                dh,
+                &sp_slot.map_or(
+                    Geo::Ndc {
+                        px: item_x,
+                        py: item_y,
+                        dw,
+                        dh,
+                    },
+                    |(mvp, tint, ord)| Geo::Spatial { mvp, tint, ord },
+                ),
                 uv,
                 // Committed wp_alpha_modifier — None is identity.
                 sd.alpha.lock().unwrap().unwrap_or(1.0) as f32,
                 upload_dmg.as_deref(),
+                dmg_since,
                 staging.as_deref_mut(),
                 dma.as_ref(),
                 &mut self.imp_cache,
@@ -435,6 +494,26 @@ impl Backend for VulkanBackend {
             if t_tick.elapsed().as_millis() >= 8 {
                 t_tick = std::time::Instant::now();
                 tick(comp);
+            }
+        }
+
+        // Static scene geometry (floor, street markings, glow
+        // trims) — solid quads ride the same draw list and get
+        // painter-sorted with the billboards at submit time.
+        if let Some(sp) = &sp_scene {
+            for (ord, item) in sp.items.iter().enumerate() {
+                if item.surf.is_none() {
+                    queue_spatial_solid(
+                        &self.ctx,
+                        &self.pipe,
+                        ds_pool,
+                        &mut self.fill_texs,
+                        item.mvp,
+                        item.tint,
+                        ord as u32,
+                        &mut draws,
+                    )?;
+                }
             }
         }
 
@@ -511,6 +590,7 @@ impl Backend for VulkanBackend {
                         1.0 - (py + img.h as i32 - spec.oy) as f32 / h as f32 * 2.0,
                     ],
                     uv: [0.0, 0.0, 1.0, 1.0],
+                    sp: None,
                 });
                 cursor_done = true;
             }
@@ -550,10 +630,12 @@ impl Backend for VulkanBackend {
                                 bi.stride.max(bi.w * 4) as usize,
                                 bi.w,
                                 bi.h,
-                                comp.ptr_pos.0 as i32 - comp.cursor_hotspot.0,
-                                comp.ptr_pos.1 as i32 - comp.cursor_hotspot.1,
-                                bi.w,
-                                bi.h,
+                                &Geo::Ndc {
+                                    px: comp.ptr_pos.0 as i32 - comp.cursor_hotspot.0,
+                                    py: comp.ptr_pos.1 as i32 - comp.cursor_hotspot.1,
+                                    dw: bi.w,
+                                    dh: bi.h,
+                                },
                                 [0.0, 0.0, 1.0, 1.0],
                                 // Client cursor surfaces keep their own
                                 // alpha modifier like any surface.
@@ -561,6 +643,7 @@ impl Backend for VulkanBackend {
                                 // Cursor images are tiny — a full
                                 // upload costs nothing.
                                 None,
+                                0,
                                 staging.as_deref_mut(),
                                 // Client cursors are shm in
                                 // practice — no dmabuf import.
@@ -592,6 +675,7 @@ impl Backend for VulkanBackend {
                 uv: [0.0, 0.0, 1.0, 1.0],
                 // The fallback arrow draws fully opaque.
                 alpha: 1.0,
+                sp: None,
             });
         }
 
@@ -617,9 +701,15 @@ impl Backend for VulkanBackend {
 
         // --- Draw phase ---
         let t_draw = std::time::Instant::now();
+        // The sky IS the clear colour in spatial mode — the
+        // wallpaper layer is skipped above and the horizon is
+        // whatever fills behind the grid.
         let clear = vk::ClearValue {
             color: vk::ClearColorValue {
-                float32: [0.25, 0.06, 0.125, 1.0],
+                float32: sp_scene
+                    .as_ref()
+                    .map(|_| crate::compositor::spatial::scene::sky(comp))
+                    .unwrap_or([0.25, 0.06, 0.125, 1.0]),
             },
         };
         unsafe {
@@ -670,7 +760,60 @@ impl Backend for VulkanBackend {
                     },
                 }],
             );
-            for d in &draws {
+            // Draw order: spatial items submit first in painter
+            // order (the scene sorts far→near; quads overdraw
+            // with no depth attachment), then every 2D draw —
+            // layers, popups, SSD, cursor — as the HUD pass.
+            let mut sp_ix: Vec<usize> = (0..draws.len())
+                .filter(|&i| draws[i].sp.is_some())
+                .collect();
+            sp_ix.sort_by_key(|&i| draws[i].sp.unwrap().2);
+            let mut ordered: Vec<&Draw> = sp_ix.iter().map(|&i| &draws[i]).collect();
+            ordered.extend(draws.iter().filter(|d| d.sp.is_none()));
+            let mut spatial_bound = false;
+            for d in ordered {
+                if let Some((mvp, tint, _ord)) = d.sp {
+                    // One rebind covers the whole spatial block —
+                    // the ordering puts them contiguously first.
+                    if !spatial_bound {
+                        dev.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipe.sp_pipeline,
+                        );
+                        spatial_bound = true;
+                    }
+                    // 96B block: mvp[16] + uv[4] + tint[4], pushed
+                    // to both stages in a single call.
+                    let mut pc = [0f32; 24];
+                    pc[..16].copy_from_slice(&mvp);
+                    pc[16..20].copy_from_slice(&d.uv);
+                    pc[20..24].copy_from_slice(&tint);
+                    let bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 96);
+                    dev.cmd_push_constants(
+                        cmd,
+                        self.pipe.sp_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        bytes,
+                    );
+                    dev.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipe.sp_layout,
+                        0,
+                        &[d.ds],
+                        &[],
+                    );
+                    dev.cmd_draw(cmd, 6, 1, 0, 0);
+                    continue;
+                }
+                // First 2D draw after the spatial block — back on
+                // the quad pipeline.
+                if spatial_bound {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe.pipeline);
+                    spatial_bound = false;
+                }
                 let mut pc = [0f32; 8];
                 pc[..4].copy_from_slice(&d.ndc);
                 pc[4..].copy_from_slice(&d.uv);

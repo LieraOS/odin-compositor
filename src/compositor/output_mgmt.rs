@@ -52,6 +52,10 @@ pub enum OutOp {
     Position { name: String, x: i32, y: i32 },
     /// Enable or disable the connector's presentation.
     Enabled { name: String, on: bool },
+    /// Toggle the connector's VRR_ENABLED property (adaptive
+    /// sync) — only reaches the backend when the driver exposed
+    /// the property at probe time.
+    AdaptiveSync { name: String, on: bool },
 }
 
 /// Pending per-head changes inside an open configuration —
@@ -168,7 +172,14 @@ impl CompState {
             head.serial_number(out.edid.serial.clone());
         }
         if v >= 4 {
-            head.adaptive_sync(omh::AdaptiveSyncState::Disabled);
+            // Real state, not a blanket Disabled — on drivers
+            // exposing VRR_ENABLED the client sees the toggle's
+            // actual position; elsewhere Disabled is the truth.
+            head.adaptive_sync(if out.vrr {
+                omh::AdaptiveSyncState::Enabled
+            } else {
+                omh::AdaptiveSyncState::Disabled
+            });
         }
     }
 

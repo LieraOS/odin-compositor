@@ -18,8 +18,10 @@ pub mod xwin;
 pub use xwin::Xwin;
 pub mod activation;
 pub mod alpha;
+mod backpressure;
 pub mod bell;
 mod blit;
+pub mod commit_timing;
 mod composite;
 pub mod content_type;
 pub mod copy_capture;
@@ -32,8 +34,10 @@ pub mod decoration;
 pub mod dialog;
 pub mod dmabuf;
 pub mod dnd;
+pub mod drm_lease;
 pub mod ext_data_control;
 pub mod ext_ftl;
+pub mod fifo;
 pub mod foreign;
 pub mod foreign_toplevel;
 pub mod fractional_scale;
@@ -56,6 +60,8 @@ pub mod pointer;
 pub mod pointer_ext;
 pub mod pointer_grab;
 mod pointer_hit;
+pub mod pointer_warp;
+pub mod positioner;
 pub mod present;
 pub mod primary_sel;
 pub mod prune;
@@ -64,8 +70,11 @@ pub mod render;
 mod scanout;
 pub mod screencopy;
 pub mod seat;
+pub mod security_context;
 pub mod session_lock;
+pub mod settings;
 pub mod shm;
+pub mod spatial;
 pub mod spb;
 pub(crate) mod ssd;
 pub mod subsurface;
@@ -117,6 +126,11 @@ pub fn now_ms() -> u32 {
 pub struct CData {
     pub pid: i32,
     pub comm: String,
+    /// Sandbox security context (wp_security_context_v1) — Some
+    /// for clients accepted through a sandbox engine's listening
+    /// socket, None on the main socket. Nesting is refused for
+    /// context-carrying clients; privileged protocols key off it.
+    pub ctx: Option<security_context::SecurityContext>,
 }
 impl CData {
     /// Identity for clients we spawn ourselves (Xwayland) where
@@ -125,6 +139,7 @@ impl CData {
         CData {
             pid: std::process::id() as i32,
             comm: "odin-spawn".into(),
+            ctx: None,
         }
     }
 }
@@ -166,6 +181,14 @@ pub struct CompState {
     /// follows motion). Drives enter/leave/motion/button events.
     /// Popups also take this — hit-test walks popups first.
     pub focus: Option<wl_surface::WlSurface>,
+    /// The most recent wl_pointer.enter serial issued to each
+    /// client — wp_pointer_warp_v1 validates its serial argument
+    /// against this ("reject if the enter serial is incorrect").
+    pub last_enter_serial: std::collections::HashMap<
+        wayland_server::backend::ClientId,
+        u32,
+    >,
+
     /// Keyboard focus — sticky: changes only on a click or an
     /// explicit focus action, never on pointer motion.
     pub kbd_focus: Option<wl_surface::WlSurface>,
@@ -202,6 +225,12 @@ pub struct CompState {
     /// Themed cursor picked via wp_cursor_shape — Some wins over
     /// cursor_surf (last request wins), cleared by set_cursor.
     pub cursor_img: Option<crate::xcursor::CursorImg>,
+    /// cursor_img is compositor-owned chrome feedback (SSD hover
+    /// over a frame zone) — holds the resolved theme name so
+    /// per-frame hover re-evaluation stays a no-op while the
+    /// zone stays the same, and leaving the frame revokes the
+    /// image without stomping a shape the client set itself.
+    pub ssd_cursor: Option<String>,
     /// Cursor image generation — bumped on every image/hotspot
     /// change so hardware cursor planes re-upload their BO.
     pub cursor_gen: u64,
@@ -493,6 +522,81 @@ pub struct CompState {
     /// Wayland client handle of the Xwayland process — surface ids
     /// in WL_SURFACE_ID messages only exist in its namespace.
     pub xwl_client: Option<wayland_server::Client>,
+    /// Client-id → human name (comm / "Xwayland"), filled at
+    /// insert time — denial logs name their clients instead of
+    /// printing raw InnerClientId pointers nobody can map.
+    pub client_names: std::collections::HashMap<wayland_backend::server::ClientId, String>,
+    /// Session-leader processes (-S/--session commands) — the
+    /// wlroots/labwc convention: when the session script exits,
+    /// the session is over and the compositor follows. The
+    /// event loop reaps them once per tick.
+    pub session_leaders: Vec<std::process::Child>,
+    /// Per-client commit-rate accounting (backpressure.rs) — a
+    /// client burst-committing faster than any display can
+    /// present gets struck, then killed, so one runaway client
+    /// can never saturate the event loop again (the observed
+    /// layer-commit flood that froze the session).
+    pub commit_rates: backpressure::CommitRates,
+    /// Security-context listening sockets handed over by
+    /// committed wp_security_context_v1 objects — the backend
+    /// tick drains them into its accept set and tags every
+    /// client they produce with the context. Each entry is
+    /// (listen_fd, close_fd, context); POLLHUP on close_fd
+    /// retires the listener.
+    pub secctx_fds: std::collections::VecDeque<(
+        std::os::fd::OwnedFd,
+        std::os::fd::OwnedFd,
+        security_context::SecurityContext,
+    )>,
+    /// Live security-context listeners — the event tick (udev AND
+    /// nested alike) polls nonblocking accepts on the listen fds;
+    /// POLLHUP on a close_fd retires its entry. Each entry is
+    /// (listen_fd, close_fd, context).
+    pub secctx_listeners: Vec<(
+        std::os::fd::OwnedFd,
+        std::os::fd::OwnedFd,
+        security_context::SecurityContext,
+    )>,
+    /// The drm-lease device — populated by the backend once
+    /// outputs exist (card fd dup + connector list); None on
+    /// nested/headless where no DRM device exists to lease.
+    pub lease_dev: Option<drm_lease::LeaseDev>,
+    /// Pending lease submits — (lease object, raw connector ids);
+    /// the backend tick runs the create_lease ioctl and answers
+    /// the object with lease_fd (granted) or finished (denied).
+    pub lease_reqs: std::collections::VecDeque<(drm_lease::Lease, Vec<u32>)>,
+    /// Pending lease revokes — (lessee id, conn raw ids) queued
+    /// by lease-object death (destroy or client disconnect); the
+    /// backend tick runs revoke_lease and un-leases the outputs.
+    pub lease_kills: Vec<(std::num::NonZeroU32, Vec<u32>)>,
+    /// Live lease objects — granted leases the backend marked;
+    /// connector unplug walks these to send finished + revoke.
+    pub lease_live: Vec<drm_lease::Lease>,
+    /// Minted connector objects — unplug sends `removed` on the
+    /// ones matching the gone connector; dead handles pruned.
+    pub lease_conn_objs: Vec<
+        wayland_protocols::wp::drm_lease::v1::server::wp_drm_lease_connector_v1::WpDrmLeaseConnectorV1,
+    >,
+    /// D-Bus settings service — the Ragnar Settings channel.
+    /// None when the session bus or the name was unreachable.
+    pub settings_bus: Option<crate::dbus::SettingsBus>,
+    /// One deferred bus-spawn retry — the session bus address
+    /// may arrive after compositor start in early-session
+    /// ordering. Set once the retry ran.
+    pub settings_bus_retried: bool,
+    /// Spatial-mode parameter tree — written via the settings
+    /// bus (phase-3 editor surface), read by the spatial
+    /// renderer (phase 2).
+    pub spatial_cfg: std::collections::BTreeMap<String, String>,
+    /// Live spatial-mode state — camera, street geometry,
+    /// drive keys. The parameter tree feeds it via
+    /// `apply_params` on every settings write.
+    pub spatial: spatial::SpatialState,
+    /// Scanout-share bridge — output capture reads the
+    /// GPU-rendered frames through it (dmabuf clients only
+    /// exist inside the GPU, a CPU re-composite can never
+    /// see them). Populated by main before outputs init.
+    pub scanout_share: crate::scanout::ScanoutShare,
     /// Outbound X requests queued by compositor actions (focus,
     /// moves, raises) — drained onto the X connection each tick
     /// so compositor code never touches x11rb directly.
@@ -540,6 +644,10 @@ pub struct Popup {
     /// Positioner-result offset relative to the parent surface.
     pub rel: (i32, i32),
     pub size: (i32, i32),
+    /// Snapshot of the positioner inputs — kept so a layer-shell
+    /// reparent (zwlr_layer_surface.get_popup) can re-solve the
+    /// placement against the real parent geometry.
+    pub spec: crate::compositor::positioner::PosSpec,
 }
 
 impl CompState {
@@ -568,6 +676,17 @@ impl CompState {
             return false;
         }
         res.client().map(|c| c.id()) == obj_client.map(|c| c.id())
+    }
+
+    /// Human name for a connected client — the comm captured at
+    /// accept ("firefox", "ragnar-taskbar") or "Xwayland" for the
+    /// X server's own connection. Denial logs use this so the
+    /// next session names the offending pair instead of raw
+    /// client-object pointers.
+    pub(crate) fn client_name(&self, client: Option<&Client>) -> String {
+        client
+            .and_then(|c| self.client_names.get(&c.id()).cloned())
+            .unwrap_or_else(|| "unknown".into())
     }
 
     /// Push all buffered outbound events to client sockets.

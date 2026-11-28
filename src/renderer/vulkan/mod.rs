@@ -271,6 +271,12 @@ impl Drop for VulkanBackend {
                 .destroy_pipeline_layout(self.pipe.layout, None);
             self.ctx
                 .device
+                .destroy_pipeline(self.pipe.sp_pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline_layout(self.pipe.sp_layout, None);
+            self.ctx
+                .device
                 .destroy_descriptor_pool(self.pipe.ds_pool, None);
             self.ctx
                 .device

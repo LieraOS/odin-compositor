@@ -300,10 +300,15 @@ impl CompState {
             if !self.layout.outputs.contains_key(&name) {
                 continue;
             }
-            if policy == crate::wm::LayoutPolicy::Floating {
-                // Floating output — freed windows get their saved
-                // floating geometry back; already-floating ones
-                // are left exactly where the user put them.
+            if matches!(
+                policy,
+                crate::wm::LayoutPolicy::Floating | crate::wm::LayoutPolicy::Spatial
+            ) {
+                // Floating and Spatial outputs don't tile — freed
+                // windows get their saved floating geometry back
+                // (the billboard shows a window's real buffer
+                // size); already-floating ones are left exactly
+                // where the user put them.
                 for surf in &members {
                     let was_tiled = surf
                         .data::<SurfaceData>()

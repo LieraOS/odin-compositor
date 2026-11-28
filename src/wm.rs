@@ -83,6 +83,14 @@ pub struct Output {
     /// choice: Floating (default) or Tiling. A window obeys the
     /// policy of the output its center sits on.
     pub policy: LayoutPolicy,
+    /// The kernel exposes a VRR_ENABLED connector property —
+    /// adaptive sync is genuinely offerable. False on drivers
+    /// that hide it (proprietary nvidia): output-management then
+    /// refuses set_adaptive_sync instead of silently ignoring.
+    pub vrr_capable: bool,
+    /// Live adaptive-sync state — head.adaptive_sync (zwlr
+    /// output-management v4) advertises exactly this.
+    pub vrr: bool,
 }
 
 /// Output layout — owns positioning + the primary contract.
@@ -95,7 +103,7 @@ pub struct Layout {
     pub policy: LayoutPolicy,
 }
 
-/// Window arrangement policies — both live on the same element
+/// Window arrangement policies — all live on the same element
 /// model; Settings picks one and it applies immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutPolicy {
@@ -103,15 +111,48 @@ pub enum LayoutPolicy {
     Floating,
     /// Tiling wm-style splits.
     Tiling,
+    /// Navigable 3D space — toplevels stand as billboards along
+    /// a street the camera flies through; chrome (layers,
+    /// popups, cursor) stays on the 2D HUD plane.
+    Spatial,
 }
 
 impl LayoutPolicy {
-    /// Flip between the two policies — the binding/Settings toggle.
+    /// Cycle through the policies — the binding/Settings toggle.
     pub fn toggle(self) -> Self {
         match self {
             Self::Floating => Self::Tiling,
-            Self::Tiling => Self::Floating,
+            Self::Tiling => Self::Spatial,
+            Self::Spatial => Self::Floating,
         }
+    }
+
+    /// The stable wire name — config file, D-Bus settings
+    /// interface and diagnostics all speak these strings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Tiling => "tiling",
+            Self::Spatial => "spatial",
+        }
+    }
+
+    /// Parse a wire name — the single accepted vocabulary for
+    /// bindings.conf, the D-Bus setter and everywhere else.
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "floating" => Some(Self::Floating),
+            "tiling" => Some(Self::Tiling),
+            "spatial" => Some(Self::Spatial),
+            _ => None,
+        }
+    }
+
+    /// Every accepted wire name — the D-Bus interface answers
+    /// this list so settings UIs can populate their choices
+    /// without hardcoding the enum.
+    pub fn all_str() -> &'static [&'static str] {
+        &["floating", "tiling", "spatial"]
     }
 }
 
@@ -203,15 +244,23 @@ impl Layout {
                 prev_ws: 0,
                 scale: 1.0,
                 policy: self.policy,
+                // Defaults — the backend probe mirrors the real
+                // VRR capability in once the connector's
+                // property list is read (main.rs / hotplug.rs).
+                vrr_capable: false,
+                vrr: false,
             },
         );
         self.relayout();
     }
 
-    /// Mark one connector primary — the flag drives the origin
-    /// placement contract, fullscreen fallbacks and X11 RandR
-    /// primary. Re-runs the auto side-by-side layout, so call it
-    /// at startup or accept that manual positions reset.
+    /// Mark one connector primary — the flag drives fullscreen
+    /// fallbacks, layer-surface defaults, window-spawn output and
+    /// X11 RandR primary. Positions are NOT touched: geometry is
+    /// owned by the saved display profile (position ops), and the
+    /// primary may legitimately sit anywhere in the space —
+    /// relayout's primary-at-origin rule is only the auto-layout
+    /// fallback for sessions with no configured positions.
     pub fn set_primary(&mut self, name: &str) {
         if !self.outputs.contains_key(name) {
             tracing::warn!(output = %name, "set_primary: unknown output");
@@ -220,7 +269,6 @@ impl Layout {
         for o in self.outputs.values_mut() {
             o.primary = o.name == name;
         }
-        self.relayout();
     }
 
     /// Primary contract: the primary output sits at the space

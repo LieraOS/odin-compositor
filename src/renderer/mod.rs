@@ -10,7 +10,6 @@
 //! the software CPU composite only when no GPU path exists at all.
 
 pub mod cpu;
-pub mod gles;
 pub mod vulkan;
 
 /// What a renderer backend needs from an output: the mode it's
@@ -25,6 +24,10 @@ pub struct OutputSpec {
     /// Connector name — per-output features (gamma ramps) key
     /// off it; "" on backends that have no real connector.
     pub name: String,
+    /// This output runs the spatial layout policy — the
+    /// renderer draws the scene as navigable 3D space instead
+    /// of flat 2D. Set per frame from the live layout policy.
+    pub spatial: bool,
 }
 
 /// A dmabuf-exported frame plane — the Output imports each fd
@@ -98,7 +101,7 @@ pub trait Backend {
     /// currently present — queued sets with a smaller or equal
     /// sequence number are guaranteed to exist inside the retired
     /// readback. Backends that always produce whole frames
-    /// (cpu/gles) report MAX: every set is presentable.
+    /// (cpu) report MAX: every set is presentable.
     fn presentable_seq(&self) -> u64 {
         u64::MAX
     }
@@ -122,24 +125,27 @@ pub trait Backend {
     }
 }
 
-/// Try backends in preference order — Vulkan, then GLES, then CPU.
+/// Try backends in preference order — Vulkan, then CPU.
 /// The card fd lets Vulkan pick the physical device that actually
 /// owns this DRM node instead of gambling on enumeration order.
-/// `ODIN_RENDERER=cpu|gles` forces a backend — the escape hatch
-/// when a driver is broken enough to render but not to fail at
-/// creation time.
+/// `ODIN_RENDERER=cpu` forces the software backend — the escape
+/// hatch when a driver is broken enough to render but not to
+/// fail at creation time. No GLES tier exists by design: it
+/// would only serve GPUs that have GLES but no Vulkan (embedded
+/// Mali/PowerVR, pre-Vulkan Intel, virtio-gpu without Venus —
+/// none of them desktop targets here), and an untestable
+/// renderer is worse than none; CPU is the honest fallback.
 pub fn create(card_fd: std::os::fd::RawFd, spec: OutputSpec) -> Box<dyn Backend> {
     match std::env::var("ODIN_RENDERER").as_deref() {
         Ok("cpu") => {
             tracing::info!("renderer: cpu (forced)");
             return Box::new(cpu::CpuBackend::new(spec.clone()));
         }
-        Ok("gles") => {
-            tracing::info!("renderer: gles (forced)");
-            return match gles::GlesBackend::new(card_fd, spec.clone()) {
-                Ok(gl) => Box::new(gl),
-                Err(_) => Box::new(cpu::CpuBackend::new(spec.clone())),
-            };
+        Ok(other) => {
+            tracing::warn!(
+                renderer = other,
+                "ODIN_RENDERER: unknown backend — normal cascade"
+            );
         }
         _ => {}
     }
@@ -149,16 +155,7 @@ pub fn create(card_fd: std::os::fd::RawFd, spec: OutputSpec) -> Box<dyn Backend>
             return Box::new(vk);
         }
         Err(err) => {
-            tracing::info!(?err, "renderer: vulkan unavailable — trying gles");
-        }
-    }
-    match gles::GlesBackend::new(card_fd, spec.clone()) {
-        Ok(gl) => {
-            tracing::info!("renderer: gles");
-            return Box::new(gl);
-        }
-        Err(err) => {
-            tracing::info!(?err, "renderer: gles unavailable — falling back to cpu");
+            tracing::info!(?err, "renderer: vulkan unavailable — falling back to cpu");
         }
     }
     Box::new(cpu::CpuBackend::new(spec.clone()))

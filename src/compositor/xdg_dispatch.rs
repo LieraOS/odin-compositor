@@ -11,9 +11,9 @@ use wayland_protocols::xdg::shell::server::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_server::protocol::wl_surface;
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum};
 
-use super::xdg::{resolve, Positioner};
+use super::positioner::Positioner;
 use super::{CompState, Popup, SurfaceData};
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CompState {
@@ -74,6 +74,15 @@ impl Dispatch<xdg_positioner::XdgPositioner, Positioner> for CompState {
             }
             xdg_positioner::Request::SetOffset { x, y } => {
                 *p.offset.lock().unwrap() = (x, y);
+            }
+            xdg_positioner::Request::SetConstraintAdjustment {
+                constraint_adjustment,
+            } => {
+                // Bitmask arrives as WEnum — unknown bits are
+                // future extensions, store what the client sent.
+                if let WEnum::Value(bits) = constraint_adjustment {
+                    *p.adjustment.lock().unwrap() = bits;
+                }
             }
             _ => {}
         }
@@ -146,9 +155,44 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for CompState {
                             .and_then(|b| b.data::<super::BufInfo>().map(|bi| (bi.w, bi.h)))
                     })
                     .unwrap_or((0, 0));
-                let (rel, size) = pos_data
-                    .map(|p| resolve(p, parent_size))
-                    .unwrap_or(((0, 0), (0, 0)));
+                // Constraint solving runs in GLOBAL space: the
+                // parent's output usable rect bounds the popup —
+                // a context menu near the screen edge flips/slides
+                // back inside instead of clipping off-screen.
+                let parent_pos = parent_surf
+                    .data::<SurfaceData>()
+                    .map(|sd| *sd.pos.lock().unwrap())
+                    .unwrap_or((0, 0));
+                let usable = state
+                    .output_of(&parent_surf)
+                    .map(|o| state.usable_rect_of(&o.name))
+                    .unwrap_or_else(|| state.layout.primary_rect());
+                let (spec, (rel, size)) = pos_data
+                    .map(|p| {
+                        let spec = p.spec();
+                        (
+                            spec,
+                            super::positioner::resolve_constrained(
+                                spec,
+                                parent_size,
+                                parent_pos,
+                                usable,
+                            ),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        // No positioner data — degenerate popup,
+                        // still creatable per protocol.
+                        let spec = super::positioner::PosSpec {
+                            size: (0, 0),
+                            anchor_rect: (0, 0, 0, 0),
+                            anchor: xdg_positioner::Anchor::None,
+                            gravity: xdg_positioner::Gravity::None,
+                            offset: (0, 0),
+                            adjustment: xdg_positioner::ConstraintAdjustment::empty(),
+                        };
+                        (spec, ((0, 0), (0, 0)))
+                    });
                 info!(?rel, ?size, "xdg popup created");
                 // Popups don't join the stacking order — they track
                 // their parent and draw above everything.
@@ -158,6 +202,7 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for CompState {
                     obj: pop.clone(),
                     rel,
                     size,
+                    spec,
                 });
                 // popup_done is dismissal — sent ONLY on
                 // outside-click in ptr_button. Firing it here

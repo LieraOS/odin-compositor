@@ -44,6 +44,16 @@ fn main() {
         naga::ShaderStage::Fragment,
         "quad_fs.spv",
     );
+    compile(
+        "shaders/spatial.vert",
+        naga::ShaderStage::Vertex,
+        "spatial_vs.spv",
+    );
+    compile(
+        "shaders/spatial.frag",
+        naga::ShaderStage::Fragment,
+        "spatial_fs.spv",
+    );
     println!("cargo:rerun-if-changed=shaders/drain.wgsl");
     // WGSL drain — naga's GLSL frontend lacks storage buffers,
     // WGSL handles them natively (no push constants needed; the

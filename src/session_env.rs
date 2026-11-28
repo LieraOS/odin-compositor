@@ -72,4 +72,21 @@ pub fn publish(socket: &str, x_display: Option<u32>) {
         )
         .status();
     debug!(?status, "systemd user environment published");
+
+    // Bind this session to the graphical-session lifecycle —
+    // units declared PartOf=graphical-session.target (the whole
+    // portal stack) only get session semantics once the target
+    // runs under THIS compositor. Starting an already-active
+    // target is a no-op, so a leftover target from a wedged
+    // previous session stays untouched and a parallel session
+    // on another VT keeps its services.
+    let status = Command::new("systemctl")
+        .args([
+            "--user",
+            "start",
+            "graphical-session-pre.target",
+            "graphical-session.target",
+        ])
+        .status();
+    debug!(?status, "graphical session targets started");
 }

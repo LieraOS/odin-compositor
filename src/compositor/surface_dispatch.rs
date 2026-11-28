@@ -172,6 +172,13 @@ impl CompState {
         surf: &wl_surface::WlSurface,
         data: &SurfaceData,
     ) {
+        // Backpressure first — a client flooding commits faster
+        // than any display can present gets struck, then killed;
+        // note_commit returns true when this commit's client was
+        // just disconnected and the surface must not be touched.
+        if state.note_commit(surf) {
+            return;
+        }
         // Any commit changes the scene — mark for render.
         state.dirty = true;
         // Committed content version — GPU texture caches
@@ -196,6 +203,63 @@ impl CompState {
         // too. Either way the returned buffer may show NOW and
         // carries the release point the swap installs below.
         let (pending, rel) = state.commit_gate(surf, data, pending);
+        // wp_fifo_v1 + wp_commit_timing_v1 — the pending pacing
+        // state applies atomically with this commit. A commit
+        // gated by wait_barrier while the barrier condition is
+        // present is NOT READY: its attach is held aside and
+        // lands when the barrier clears at the next present.
+        // The same holds for a commit-timing timestamp in the
+        // future. Neither gate touches fence-stashed or syncobj
+        // commits — explicit-sync clients pace themselves.
+        let (fifo_set, fifo_wait) = std::mem::take(&mut *data.fifo_pend.lock().unwrap());
+        let ct_ts = data.ct_pend.lock().unwrap().take();
+        let mut pending = pending;
+        if rel.is_none() {
+            if let Some(Some(buf)) = pending.as_ref() {
+                let barrier = data.fifo_barrier.load(std::sync::atomic::Ordering::SeqCst);
+                let ct_future = ct_ts.map(|(s, n)| {
+                    let (cs, cn) = super::commit_timing::clock_now();
+                    // Nanosecond-total comparison — the 2 ms
+                    // slack keeps "present now" timestamps out
+                    // of the stash path.
+                    let target = s as u128 * 1_000_000_000 + n as u128;
+                    let now = cs as u128 * 1_000_000_000 + cn as u128;
+                    target > now + 2_000_000
+                });
+                if fifo_wait && barrier {
+                    // Hold for the refresh boundary — the bool
+                    // rides along so a set_barrier in the same
+                    // commit arms when the update really latches.
+                    // A superseded stash releases normally —
+                    // the client's buffer pool must not wedge.
+                    if let Some((old_buf, _)) = data.fifo_stash.lock().unwrap().take() {
+                        if old_buf.is_alive() {
+                            state.pending_release.push(old_buf);
+                        }
+                    }
+                    *data.fifo_stash.lock().unwrap() = Some((buf.clone(), fifo_set));
+                    pending = None;
+                } else if ct_future == Some(true) {
+                    if let Some((old_buf, ..)) = data.ct_stash.lock().unwrap().take() {
+                        if old_buf.is_alive() {
+                            state.pending_release.push(old_buf);
+                        }
+                    }
+                    let (s, n) = ct_ts.unwrap();
+                    *data.ct_stash.lock().unwrap() = Some((buf.clone(), s, n));
+                    pending = None;
+                }
+            }
+        }
+        if fifo_set && pending.is_some() {
+            // The barriered update latches now — the condition
+            // holds until the first present after it.
+            data.fifo_barrier
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(ts) = ct_ts {
+            *data.ct_shown.lock().unwrap() = Some(ts);
+        }
         let new_attach = pending.is_some();
         if let Some(next) = pending {
             let next_id = next.as_ref().map(|b| b.id());
@@ -296,6 +360,17 @@ impl CompState {
             // (u.2 == None) stays full — the renderer marks
             // the state synced (Some(vec![])) once the
             // texture provably holds the latest content.
+            // A freshly cleared accumulation (Some(empty) —
+            // a renderer consumed it) restarts at THIS commit:
+            // u.3 records that start generation so renderers
+            // can tell whether the rects cover the diff their
+            // own texture cache needs, or miss commits another
+            // output already consumed (→ full upload instead).
+            let restarting = matches!(u.2.as_ref(), Some(rs) if rs.is_empty());
+            if restarting {
+                u.3 = data.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+                u.2 = Some(Vec::new());
+            }
             match (u.2.is_some(), this_dmg) {
                 (true, Some(new)) => {
                     let acc = u.2.as_mut().unwrap();
