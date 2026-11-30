@@ -56,6 +56,32 @@ impl CompState {
         }
     }
 
+    /// Left press on a pushed scene prop — activates it: the
+    /// compositor emits PropActivated on the settings bus and
+    /// swallows the press. Props are compositor-owned scene
+    /// objects, not clients — nobody else may see the click.
+    /// Runs before the orbit arm: a prop hit is activation,
+    /// never camera grab.
+    pub(crate) fn spatial_prop_press(&mut self, button: u32, x: f64, y: f64) -> bool {
+        if button != BTN_LEFT || !self.spatial_at(x, y) {
+            return false;
+        }
+        let Some(o) = self.spatial_output_at(x, y) else {
+            return false;
+        };
+        let (w, h) = (o.mode.0 as f32, o.mode.1 as f32);
+        match super::pick::nearest(self, w, h, x - o.x as f64, y - o.y as f64) {
+            Some(super::pick::Nearest::Prop(id)) => {
+                if let Some(bus) = &self.settings_bus {
+                    bus.prop_activated(&id);
+                }
+                tracing::info!(prop = %id, "scene prop activated");
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The left release ending an orbit is swallowed — the
     /// client never saw the press either.
     pub(crate) fn spatial_orbit_release(&mut self, button: u32) -> bool {

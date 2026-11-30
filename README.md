@@ -31,22 +31,31 @@ output, floating on the right](docs/screenshot.png)
 - **Direct DRM/KMS session** — runs on a real VT via
   libseat/seatd, no parent compositor required; can sit on a
   second VT next to an existing session
-- **Vulkan renderer** — per-surface damage tracking,
-  retained rendering, direct scanout of renderer parities and
-  eligible fullscreen client buffers; CPU fallback when no GPU
-  path exists (the OpenGL ES slot in the cascade is reserved
-  but not yet implemented)
+- **Vulkan renderer** — per-surface damage tracking, retained
+  rendering, zero-copy scanout: the CRTC page-flips the
+  renderer's own GPU images directly, and a lone fullscreen
+  dmabuf client flips its buffer to the display with no
+  compositing at all; CPU fallback when no GPU path exists
+  (the OpenGL ES slot in the cascade is reserved but not yet
+  implemented)
 - **Own XWM** — XWayland clients are first-class citizens:
   windowing, focus, override-redirects, EWMH basics and
   clipboard bridging in both directions
 - **Per-monitor layouts** — every output independently runs
-  floating (default) or master/stack tiling, switchable live
-  without a restart; a window dragged across monitors adopts
-  the destination's policy; fullscreen clients always bypass
-  the grid
+  floating (default), master/stack tiling or the spatial 3D
+  mode, switchable live without a restart; a window dragged
+  across monitors adopts the destination's policy; fullscreen
+  clients always bypass the grid
+- **Spatial 3D mode** — a navigable 3D world per output:
+  windows stand as billboards along a street with a
+  perspective floor grid; the camera flies via scroll, drag,
+  touch gestures or keys — see [Spatial mode](#spatial-mode)
+- **D-Bus settings channel** — `org.liera.Odin` on the session
+  bus exposes layout policies, the output map and the whole
+  spatial parameter tree to shells and settings tools
 - **Workspaces** — i3 model: workspaces own outputs, windows
   own workspaces
-- **~40 Wayland protocols** — layer-shell, session-lock,
+- **~45 Wayland protocols** — layer-shell, session-lock,
   screencopy and image-copy-capture, explicit sync via
   drm-syncobj, output management, IME, tablet input and more:
   see [PROTOCOLS.md](PROTOCOLS.md) for the full list with
@@ -54,6 +63,13 @@ output, floating on the right](docs/screenshot.png)
 - **Hardware cursor plane** — pointer motion is a
   `MOVE_CURSOR` ioctl, not a composite; drivers without a
   cursor plane fall back to the software cursor automatically
+- **Portals wired** — the shipped `odin-portals.conf` routes
+  screen sharing and screenshots to the
+  `xdg-desktop-portal-wlr` backend (Odin speaks
+  `zwlr_screencopy_v1` and `ext_image_copy_capture_v1`) and
+  everything else to GTK, so screen sharing in video calls
+  works the standard portal way once that backend is
+  installed
 
 ## Requirements
 
@@ -67,6 +83,10 @@ output, floating on the right](docs/screenshot.png)
 - Rust toolchain (edition 2021) — shaders are compiled to
   SPIR-V at build time via `naga`, no external shader
   toolchain needed
+- Optional: `xdg-desktop-portal` + `xdg-desktop-portal-wlr`
+  for screen sharing and screenshots in sandboxed clients
+  (the `odin-portals.conf` backend map is installed by the
+  package)
 
 ## Install and run
 
@@ -170,12 +190,53 @@ compositor, not a shell. It grows as real needs show up:
 Everything else — volume keys, launchers, screenshots — is
 one `spawn <command>` away from your favourite tool.
 
+## Spatial mode
+
+The third layout policy turns an output into a navigable 3D
+world: a sky, a perspective floor grid receding to the
+horizon, and every toplevel window standing as a billboard
+along a street — popups and subsurfaces ride their parent's
+billboard. Switch per output at runtime over D-Bus:
+
+```sh
+busctl --user call org.liera.Odin /org/liera/Odin \
+    org.liera.Odin.Settings SetPolicy ss HDMI-A-1 spatial
+```
+
+(or persist `policy.HDMI-A-1 = spatial` in `bindings.conf`).
+
+| Input | Effect |
+|-------|--------|
+| Scroll on empty scene space | Fly along the view axis (horizontal scroll strafes) |
+| Left-drag on empty scene space | Orbit the camera — the world follows the pointer |
+| Two fingers (touchscreen) | Pinch flies, midpoint drag orbits |
+| `W` + arrows / `PgUp`/`PgDn` | Keyboard fallback: fly/turn/raise |
+| Click / tap a billboard | Focus the window; typing reaches the client |
+
+The ownership rule: billboards, panels and menus keep their
+input — scrolling over a window is window scrolling. Empty
+scene space (sky, floor, the desktop backdrop) belongs to the
+camera.
+
+Scene and camera parameters are runtime-tunable over the same
+bus — `scene.bg`, `camera.fov`,
+`camera.orbit`, `camera.scroll`, `camera.pinch`,
+`camera.pitch`, `camera.yaw`, `street.width`,
+`street.spacing`, `grid.color`, `grid.step` and friends:
+
+```sh
+busctl --user call org.liera.Odin /org/liera/Odin \
+    org.liera.Odin.Settings SetSpatialParam ss camera.fov 75.0
+```
+
 ## Architecture
 
 | Module | Responsibility |
 |--------|----------------|
 | `src/compositor/` | Wayland protocol implementation: globals, surface lifecycle, layer-shell, seat input, pointer extensions, cursor shapes, clipboard, rendering order, window operations |
-| `src/wm.rs` | Layout policies and output layout (floating, master/stack tiling, primary output) |
+| `src/compositor/spatial/` | The 3D world: scene graph, camera math, ray picking, touch/pointer camera gestures, CPU rasterizer |
+| `src/compositor/settings.rs`, `src/dbus.rs` | The `org.liera.Odin` session-bus service — policy/param reads over a published snapshot, writes queued for frame-tick apply |
+| `src/wm.rs` | Layout policies and output layout (floating, master/stack tiling, spatial, primary output) |
 | `src/backend/` | Platform side: DRM/KMS outputs, libinput, event loop, GPU probing, nested backend |
 | `src/renderer/` | Swappable render backends: `vulkan/` (primary), `gles/` (reserved, unimplemented), `cpu/` (fallback) |
 | `src/xwm/` | X window manager for XWayland: connection handshake, event dispatch, EWMH, selection bridging, X socket lifecycle |

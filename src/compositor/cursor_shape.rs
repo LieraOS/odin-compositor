@@ -108,11 +108,13 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                 // Same rule as wl_pointer.set_cursor — only the
                 // client under the pointer may shape it; a
                 // background client's shape device must not
-                // hijack the pointer image.
-                if state
-                    .focus
-                    .as_ref()
-                    .is_none_or(|f| !state.client_matches(f, Some(client.clone())))
+                // hijack the pointer image. SetShape carries no
+                // serial, so the proofs are an un-revoked pointer
+                // enter (last_enter_serial holds live entries
+                // only — leaves drop them) or a fresh hit at the
+                // pointer position on one of its surfaces.
+                if !state.last_enter_serial.contains_key(&client.id())
+                    && !state.ptr_over_client(client)
                 {
                     static DENIED: std::sync::atomic::AtomicU32 =
                         std::sync::atomic::AtomicU32::new(0);
@@ -132,11 +134,12 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                 // cursor the client set before; set_cursor on
                 // wl_pointer clears this again (see seat.rs).
                 for name in shape_names(shape) {
-                    let key = (name.to_string(), 24u32);
+                    let px = state.cursor_px();
+                    let key = (name.to_string(), px);
                     let img = state
                         .cursor_cache
                         .entry(key)
-                        .or_insert_with(|| crate::xcursor::load(name, 24))
+                        .or_insert_with(|| crate::xcursor::load(name, px))
                         .clone();
                     if let Some(img) = img {
                         state.cursor_img = Some(img);

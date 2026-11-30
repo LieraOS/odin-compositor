@@ -66,6 +66,7 @@ pub mod present;
 pub mod primary_sel;
 pub mod prune;
 pub mod pump;
+mod release;
 pub mod render;
 mod scanout;
 pub mod screencopy;
@@ -183,11 +184,26 @@ pub struct CompState {
     pub focus: Option<wl_surface::WlSurface>,
     /// The most recent wl_pointer.enter serial issued to each
     /// client — wp_pointer_warp_v1 validates its serial argument
-    /// against this ("reject if the enter serial is incorrect").
+    /// against this ("reject if the enter serial is incorrect"),
+    /// and wl_pointer.set_cursor quotes the same serial as its
+    /// proof of pointer ownership. An entry's presence means the
+    /// client currently holds an un-revoked pointer enter —
+    /// wp_cursor_shape carries no serial, so its gate reads
+    /// membership instead of the serial value.
     pub last_enter_serial: std::collections::HashMap<
         wayland_server::backend::ClientId,
         u32,
     >,
+    /// Last primary-button press on an SSD titlebar — surface id,
+    /// timestamp and position; a second press on the same window's
+    /// title inside the double-click window toggles maximize
+    /// instead of starting another move grab.
+    pub title_press: Option<(
+        wayland_server::backend::ObjectId,
+        std::time::Instant,
+        i32,
+        i32,
+    )>,
 
     /// Keyboard focus — sticky: changes only on a click or an
     /// explicit focus action, never on pointer motion.
@@ -206,18 +222,24 @@ pub struct CompState {
     /// relative-pointer clients — grouped into one event per
     /// frame like the absolute path.
     pub rel_pending: (f64, f64, f64, f64),
-    /// Buffers swapped out of `shown_buf` — released only after
-    /// a frame that no longer samples them has been presented.
-    /// With dmabuf textures the client may legally rewrite a
-    /// released buffer at once, so releasing at attach time let
-    /// clients paint over pixels the CRTC was still scanning
-    /// (the sporadic import-path flicker). Two frame_done hops
-    /// of margin: pending → next → released.
-    pub pending_release: Vec<wl_buffer::WlBuffer>,
-    /// One presented frame older than `pending_release`.
-    pub release_next: Vec<wl_buffer::WlBuffer>,
-    /// Two presented frames old — nothing still scans them.
-    pub release_ready: Vec<wl_buffer::WlBuffer>,
+    /// Buffers swapped out of `shown_buf`, tagged
+    /// (sweep, outputs-that-may-still-sample) — released once
+    /// every masked output completed a flip submitted AFTER the
+    /// tag sweep: the wlroots model, where the page-flip event
+    /// is the "the replaced frame left the CRTC" anchor. A
+    /// dmabuf the CRTC or an in-flight submission still samples
+    /// must never be released — the client may legally rewrite
+    /// it at once (the window-region flicker that motivated
+    /// this).
+    pub pending_release: std::collections::VecDeque<(
+        u64,
+        Vec<String>,
+        wl_buffer::WlBuffer,
+    )>,
+    /// Per-output flip frontier — newest submitted sweep, newest
+    /// completed sweep, and the sweeps of flips still in flight.
+    /// The release anchor `pending_release` waits on.
+    pub flip_state: std::collections::HashMap<String, release::FlipFrontier>,
     /// Client-provided cursor surface from wl_pointer.set_cursor.
     pub cursor_surf: Option<wl_surface::WlSurface>,
     /// Cursor hotspot — offset inside the cursor image.
@@ -348,6 +370,24 @@ pub struct CompState {
     pub damage_taken: bool,
     /// The drained damage of the current sweep (see latch).
     pub frame_damage: Option<Vec<(i32, i32, i32, i32)>>,
+    /// Present-sweep counter — bumped once per damage drain in
+    /// `present_damage`, i.e. once per sweep regardless of how
+    /// many outputs render. Pacing bookkeeping (`frame_done`)
+    /// keys its once-per-sweep work on this.
+    pub sweep_no: u64,
+    /// The sweep in which a real present last happened — set by
+    /// every successful flip/in-place path. Compared against
+    /// `release_sweep` so the pacing latch counts presented
+    /// frames, not `frame_done` call sites.
+    pub presented_sweep: u64,
+    /// The sweep the fifo/commit-timing pacing latch last ran
+    /// on — real presents only, never phantom `frame_done`
+    /// calls from drains that presented nothing.
+    pub release_sweep: u64,
+    /// The sweep whose frame callbacks already fired — caps
+    /// `cb.done` at once per sweep even when several presents
+    /// and phantom drains land `frame_done` repeatedly.
+    pub cb_sweep: u64,
     /// Presentation sequence — one number per presented frame,
     /// reported through wp_presentation_feedback.presented.
     pub present_seq: u64,
@@ -477,13 +517,12 @@ pub struct CompState {
     /// their fences (explicit syncobj point or implicit dmabuf
     /// fence) and lands the buffer once signaled.
     pub sync_waiters: Vec<wl_surface::WlSurface>,
-    /// Deferred syncobj release-point signals — the same
-    /// pending→next→ready staging wl_buffer.release uses:
-    /// two presented frames before the client's timeline sees
-    /// the point, so the GPU is provably done sampling.
-    pub tsig_pending: Vec<crate::compositor::syncobj::SyncPoint>,
-    pub tsig_next: Vec<crate::compositor::syncobj::SyncPoint>,
-    pub tsig_ready: Vec<crate::compositor::syncobj::SyncPoint>,
+    /// Deferred syncobj release-point signals — same
+    /// (sweep, output-mask) tagging as `pending_release`: the
+    /// client's timeline sees the point once every output that
+    /// sampled the buffer flipped past it.
+    pub tsig_pending:
+        std::collections::VecDeque<(u64, Vec<String>, crate::compositor::syncobj::SyncPoint)>,
     /// Primary selection owner — unified SelSrc so a
     /// data-control manager and a wp_primary_selection owner
     /// share the same slot.

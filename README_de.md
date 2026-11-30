@@ -34,21 +34,32 @@ linken Output, Floating auf dem rechten](docs/screenshot.png)
   libseat/seatd, kein Eltern-Compositor nötig; kann parallel zu
   einer bestehenden Session auf einem zweiten VT sitzen
 - **Vulkan-Renderer** — Damage-Tracking pro Surface, Retained
-  Rendering, Direct Scanout der Renderer-Parities und
-  geeigneter Vollbild-Client-Buffer; CPU-Fallback, wenn kein
-  GPU-Pfad existiert (der OpenGL-ES-Slot in der Kaskade ist
-  reserviert, aber noch nicht implementiert)
+  Rendering, Zero-Copy-Scanout: die CRTC flipped die eigenen
+  GPU-Images des Renderers direkt, und ein alleiniger
+  Vollbild-DMABUF-Client flipped seinen Buffer ganz ohne
+  Compositing aufs Display; CPU-Fallback, wenn kein GPU-Pfad
+  existiert (der OpenGL-ES-Slot in der Kaskade ist reserviert,
+  aber noch nicht implementiert)
 - **Eigener XWM** — XWayland-Clients sind gleichberechtigte
   Bürger: Fensterung, Fokus, Override-Redirects, EWMH-Basics
   und Clipboard-Bridging in beide Richtungen
 - **Layouts pro Monitor** — jeder Output fährt unabhängig
-  Floating (Standard) oder Master/Stack-Tiling, live
-  umschaltbar ohne Neustart; ein über Monitorgrenzen gezogenes
-  Fenster übernimmt die Policy des Ziels; Vollbild-Clients
-  sitzen dem Grid grundsätzlich fern
+  Floating (Standard), Master/Stack-Tiling oder den
+  Spatial-3D-Modus, live umschaltbar ohne Neustart; ein über
+  Monitorgrenzen gezogenes Fenster übernimmt die Policy des
+  Ziels; Vollbild-Clients sitzen dem Grid grundsätzlich fern
+- **Spatial-3D-Modus** — eine befahrbare 3D-Welt pro Output:
+  Fenster stehen als Billboards entlang einer Straße mit
+  perspektivischem Boden-Grid; die Kamera fliegt per Scroll,
+  Drag, Touch-Gesten oder Tasten — siehe
+  [Spatial-Modus](#spatial-modus)
+- **D-Bus-Settings-Kanal** — `org.liera.Odin` auf dem
+  Session-Bus stellt Layout-Policies, die Output-Map und den
+  kompletten Spatial-Parameterbaum für Shells und
+  Settings-Werkzeuge bereit
 - **Workspaces** — i3-Modell: Workspaces besitzen Outputs,
   Fenster besitzen Workspaces
-- **~40 Wayland-Protokolle** — Layer-Shell, Session-Lock,
+- **~45 Wayland-Protokolle** — Layer-Shell, Session-Lock,
   Screencopy und Image-Copy-Capture, explizite Synchronisation
   via drm-syncobj, Output-Management, IME, Tablet-Input und
   mehr: die volle Liste mit Implementierungsnotizen steht in
@@ -57,6 +68,13 @@ linken Output, Floating auf dem rechten](docs/screenshot.png)
   `MOVE_CURSOR`-Ioctl statt eines Composite; Treiber ohne
   Cursor-Plane fallen automatisch auf den Software-Cursor
   zurück
+- **Portals verdrahtet** — die mitgelieferte
+  `odin-portals.conf` routet Bildschirmfreigabe und
+  Screenshots ans `xdg-desktop-portal-wlr`-Backend (Odin
+  spricht `zwlr_screencopy_v1` und
+  `ext_image_copy_capture_v1`) und alles andere an GTK —
+  Screen-Sharing in Videocalls läuft damit auf dem
+  üblichen Portal-Weg, sobald dieses Backend installiert ist
 
 ## Voraussetzungen
 
@@ -72,6 +90,10 @@ linken Output, Floating auf dem rechten](docs/screenshot.png)
 - Rust-Toolchain (Edition 2021) — Shader werden zur Build-Zeit
   via `naga` nach SPIR-V kompiliert, keine externe Shader-
   Toolchain nötig
+- Optional: `xdg-desktop-portal` + `xdg-desktop-portal-wlr`
+  für Bildschirmfreigabe und Screenshots in sandboxed Clients
+  (die `odin-portals.conf`-Backend-Map installiert das Paket
+  mit)
 
 ## Installation und Start
 
@@ -178,12 +200,55 @@ auftauchen:
 Alles andere — Lautstärketasten, Launcher, Screenshots — ist
 ein `spawn <Kommando>` vom Lieblingswerkzeug entfernt.
 
+## Spatial-Modus
+
+Die dritte Layout-Policy verwandelt einen Output in eine
+befahrbare 3D-Welt: Himmel, ein zum Horizont laufendes
+perspektivisches Boden-Grid und jedes Toplevel-Fenster als
+Billboard entlang einer Straße — Popups und Subsurfaces fahren
+auf dem Eltern-Billboard mit. Umschalten pro Output zur
+Laufzeit über D-Bus:
+
+```sh
+busctl --user call org.liera.Odin /org/liera/Odin \
+    org.liera.Odin.Settings SetPolicy ss HDMI-A-1 spatial
+```
+
+(oder persistent `policy.HDMI-A-1 = spatial` in
+`bindings.conf`).
+
+| Eingabe | Wirkung |
+|---------|---------|
+| Scroll auf leerem Szenenraum | Entlang der Blickachse fliegen (horizontales Scrollen strafed) |
+| Links-Drag auf leerem Szenenraum | Kamera orbitieren — die Welt folgt dem Pointer |
+| Zwei Finger (Touchscreen) | Pinch fliegt, Mittelpunkts-Drag orbitiert |
+| `W` + Pfeile / `BildUp`/`BildDn` | Tastatur-Fallback: fliegen/drehen/steigen |
+| Klick / Tap auf ein Billboard | Fenster fokussieren; Tastenanschläge erreichen den Client |
+
+Die Besitzregel: Billboards, Panels und Menüs behalten ihre
+Eingabe — Scroll über einem Fenster ist Fenster-Scroll. Leerer
+Szenenraum (Himmel, Boden, die Desktop-Backdrop) gehört der
+Kamera.
+
+Szenen- und Kamera-Parameter sind zur Laufzeit über denselben
+Bus einstellbar — `scene.bg`, `camera.fov`,
+`camera.orbit`, `camera.scroll`, `camera.pinch`,
+`camera.pitch`, `camera.yaw`, `street.width`,
+`street.spacing`, `grid.color`, `grid.step` und weitere:
+
+```sh
+busctl --user call org.liera.Odin /org/liera/Odin \
+    org.liera.Odin.Settings SetSpatialParam ss camera.fov 75.0
+```
+
 ## Architektur
 
 | Modul | Zuständigkeit |
 |-------|---------------|
 | `src/compositor/` | Wayland-Protokoll-Implementierung: Globals, Surface-Lebenszyklus, Layer-Shell, Seat-Input, Pointer-Erweiterungen, Cursor-Shapes, Zwischenablage, Render-Reihenfolge, Fenster-Operationen |
-| `src/wm.rs` | Layout-Policies und Output-Layout (Floating, Master/Stack-Tiling, primärer Output) |
+| `src/compositor/spatial/` | Die 3D-Welt: Szenengraph, Kamera-Mathematik, Ray-Picking, Touch-/Pointer-Kamera-Gesten, CPU-Rasterizer |
+| `src/compositor/settings.rs`, `src/dbus.rs` | Der `org.liera.Odin`-Session-Bus-Dienst — Policy-/Parameter-Reads über einen publizierten Snapshot, Writes als Queue für den Frame-Tick |
+| `src/wm.rs` | Layout-Policies und Output-Layout (Floating, Master/Stack-Tiling, Spatial, primärer Output) |
 | `src/backend/` | Plattformseite: DRM/KMS-Outputs, libinput, Event-Loop, GPU-Probing, verschachteltes Backend |
 | `src/renderer/` | Austauschbare Render-Backends: `vulkan/` (primär), `gles/` (reserviert, nicht implementiert), `cpu/` (Fallback) |
 | `src/xwm/` | X-Window-Manager für XWayland: Verbindungs-Handshake, Event-Dispatch, EWMH, Selection-Bridging, X-Socket-Lebenszyklus |

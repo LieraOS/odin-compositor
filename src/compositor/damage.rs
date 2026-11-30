@@ -20,6 +20,9 @@ impl CompState {
             return self.frame_damage.clone();
         }
         self.damage_taken = true;
+        // Once per sweep — every later call in the same sweep
+        // returns the memoized set without touching this.
+        self.sweep_no += 1;
         self.frame_damage = if self.damage_full {
             self.damage_full = false;
             self.damage.clear();

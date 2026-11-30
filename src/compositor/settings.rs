@@ -103,6 +103,18 @@ pub fn drain(state: &mut CompState) {
                 apply_spatial(state, key, Some(value))
             }
             crate::dbus::SettingsOp::RemoveSpatialParam { key } => apply_spatial(state, key, None),
+            // Scene props are pure spatial state — no layout
+            // apply, just a repaint.
+            crate::dbus::SettingsOp::SetSceneProp { id, prop } => {
+                info!(id = %id, "settings: scene prop set");
+                state.spatial.props.insert(id, prop);
+                state.damage_everything();
+            }
+            crate::dbus::SettingsOp::RemoveSceneProp { id } => {
+                info!(id = %id, "settings: scene prop removed");
+                state.spatial.props.remove(&id);
+                state.damage_everything();
+            }
         }
     }
     if layout_dirty {

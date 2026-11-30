@@ -13,6 +13,7 @@
 //! clear colour. Units are surface pixels; world +Y is up.
 
 use super::math::*;
+use super::props::{self, PropSlot};
 use crate::compositor::CompState;
 use std::collections::HashMap;
 use wayland_server::protocol::wl_surface;
@@ -51,6 +52,9 @@ pub struct SpatialScene {
     /// 2D-scene surface up here to draw it spatially.
     pub by_surf: HashMap<wayland_server::backend::ObjectId, usize>,
     pub slots: Vec<Slot>,
+    /// Prop faces the pointer pick can hit — ids ride along so
+    /// activation reports WHICH prop was clicked.
+    pub prop_slots: Vec<PropSlot>,
     pub pv_inv: Mat4,
     pub eye: Vec3,
     /// Sky clear colour — the CPU rasterizer needs it inline
@@ -142,6 +146,14 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32) -> SpatialScene {
             &mut items,
         );
         x += step;
+    }
+
+    // Props — the provider-pushed city objects (directory
+    // towers, slabs). Pure geometry; painter sort interleaves
+    // them with billboards by depth like everything else.
+    let mut prop_slots = Vec::new();
+    for (id, p) in &sp.props {
+        props::emit(id, p, &pv, &mut items, &mut prop_slots);
     }
 
     // Billboards — topmost window nearest the camera, rows
@@ -300,6 +312,7 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32) -> SpatialScene {
         items,
         by_surf: by_surf2,
         slots,
+        prop_slots,
         pv_inv,
         eye: sp.eye,
         sky: sp.sky_rgba,
@@ -352,48 +365,4 @@ fn collect_subs(
 /// clear entirely.
 pub fn sky(state: &CompState) -> [f32; 4] {
     state.spatial.sky_rgba
-}
-
-/// Drive the camera from held keys — called once per tick;
-/// `dt` seconds. Forward moves along the view direction,
-/// left/right yaw the camera, PgUp/PgDn rise/sink. All speeds
-/// are world units/sec and rad/sec — plain constants beat more
-/// parameters here.
-pub fn drive(state: &mut CompState, dt: f32) -> bool {
-    let k = state.spatial.keys.0;
-    if k == 0 || dt <= 0.0 {
-        return false;
-    }
-    use super::spatial_keys as sk;
-    let sp = &mut state.spatial;
-    let (sy, cy) = sp.yaw.sin_cos();
-    let (sp_, cp) = sp.pitch.sin_cos();
-    let fwd = [sy * cp, sp_, -cy * cp];
-    let speed = 1400.0f32;
-    if k & sk::FWD != 0 {
-        for a in 0..3 {
-            sp.eye[a] += fwd[a] * speed * dt;
-        }
-    }
-    if k & sk::BACK != 0 {
-        for a in 0..3 {
-            sp.eye[a] -= fwd[a] * speed * dt;
-        }
-    }
-    let yaw_rate = 1.6f32;
-    if k & sk::LEFT != 0 {
-        sp.yaw -= yaw_rate * dt;
-    }
-    if k & sk::RIGHT != 0 {
-        sp.yaw += yaw_rate * dt;
-    }
-    let lift = 900.0f32;
-    if k & sk::UP != 0 {
-        sp.eye[1] += lift * dt;
-    }
-    if k & sk::DOWN != 0 {
-        // Never sink through the floor.
-        sp.eye[1] = (sp.eye[1] - lift * dt).max(80.0);
-    }
-    true
 }

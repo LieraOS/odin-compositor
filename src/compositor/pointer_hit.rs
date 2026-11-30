@@ -179,6 +179,42 @@ impl CompState {
         )
     }
 
+    /// Is the pointer currently over a surface owned by
+    /// `client`? Evaluated at request time, not read from the
+    /// cached `focus`: that cache trails the hit-test by a frame
+    /// and stays stale while the pointer rests, so a transient
+    /// hit flap (chrome band, layer overlap) would otherwise
+    /// strand a legitimate set_cursor/SetShape claim — the
+    /// surface under the pointer NOW is the ground truth the
+    /// protocol defines those requests' validity by.
+    pub(crate) fn ptr_over_client(&self, client: &wayland_server::Client) -> bool {
+        self.hit(self.ptr_pos.0, self.ptr_pos.1)
+            .and_then(|(s, _, _)| s.client())
+            .is_some_and(|c| c.id() == client.id())
+    }
+
+    /// The xcursor pixel size for the output under the pointer —
+    /// theme sizes are nominal at scale 1; on a scaled output a
+    /// bare-24 load makes the theme serve a small file whose
+    /// hotspot lands offset from the visible glyph.
+    pub(crate) fn cursor_px(&self) -> u32 {
+        let (px, py) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
+        let scale = self
+            .layout
+            .outputs
+            .values()
+            .find(|o| {
+                o.enabled
+                    && px >= o.x
+                    && px < o.x + o.mode.0 as i32
+                    && py >= o.y
+                    && py < o.y + o.mode.1 as i32
+            })
+            .map(|o| o.scale)
+            .unwrap_or(1.0);
+        (24.0 * scale.max(0.5)).ceil() as u32
+    }
+
     /// The window under a point for compositor purposes (focus,
     /// raise) — popups return their parent so a menu click keeps
     /// the owning window focused.

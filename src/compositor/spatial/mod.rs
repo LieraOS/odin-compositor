@@ -13,9 +13,11 @@
 //! Every scene number is a `SetSpatialParam` key — the Ragnar
 //! Settings editor owns the look; this file only ships defaults.
 
+pub mod drive;
 pub mod gesture;
 pub mod math;
 pub mod pick;
+pub mod props;
 pub mod raster;
 pub mod scene;
 
@@ -62,6 +64,10 @@ pub struct SpatialState {
     pub orbit_speed: f32,
     pub scroll_speed: f32,
     pub pinch_speed: f32,
+    /// Pushed scene objects — the provider-owned city content.
+    /// The compositor renders geometry only; what a prop means
+    /// is entirely the provider's business.
+    pub props: BTreeMap<String, props::Prop>,
 }
 
 /// A running two-finger camera gesture — slot ids plus each
@@ -122,6 +128,7 @@ impl Default for SpatialState {
             orbit_speed: 0.004,
             scroll_speed: 100.0,
             pinch_speed: 6.0,
+            props: BTreeMap::new(),
         }
     }
 }
@@ -261,7 +268,7 @@ impl crate::compositor::CompState {
         }
         let dt = self.spatial.last_drive.elapsed().as_secs_f32().min(0.1);
         self.spatial.last_drive = std::time::Instant::now();
-        if scene::drive(self, dt) {
+        if drive::drive(self, dt) {
             self.damage_everything();
         }
     }

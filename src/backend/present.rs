@@ -101,6 +101,7 @@ impl Output {
             // tearing belongs to the direct-scanout path.
             if self.flip_or_modeset(fb, comp, who, false) {
                 self.presented_seq = seq;
+                comp.presented_sweep = comp.sweep_no;
                 comp.frame_done(&self.name);
                 return true;
             }
@@ -226,6 +227,7 @@ impl Output {
             return false; // modeset denied — nothing presented
         }
         self.presented_seq = seq;
+        comp.presented_sweep = comp.sweep_no;
         // Dirtyfb push after the scanout is pointing at this fb —
         // tells host-backed drivers (virtio) which rects changed.
         let t_dirty = std::time::Instant::now();
@@ -304,8 +306,10 @@ impl Output {
             self.crtc_set = true;
             self.last_fb = Some(fb);
             // A modeset lands the fb on the CRTC immediately —
-            // same protection as a pending flip.
+            // same protection as a pending flip, and the release
+            // frontier advances right here (no event follows).
             self.flipped_parity = self.scan_fbs.iter().position(|&f| f == fb);
+            comp.note_modeset(&self.name);
             super::scanout_share::note_scanned(self);
             self.master_denials = 0;
             tracing::info!("udev output: mode set, first frame presented");
@@ -321,6 +325,10 @@ impl Output {
                     return false;
                 }
                 self.flip_pending = None;
+                // The event is gone but the flip DID land (the
+                // CRTC moved on) — advance the release frontier
+                // or queued buffers would wait forever.
+                comp.note_flip_landed(&self.name);
                 tracing::warn!(
                     output = %self.name,
                     "page_flip event never arrived — retrying anyway"
@@ -384,8 +392,10 @@ impl Output {
             self.last_fb = Some(fb);
             self.flip_pending = Some(std::time::Instant::now());
             // The flip is in flight — its parity is untouchable
-            // until a newer flip lands. Maps to None on the
+            // until a newer flip lands, and its kernel event is
+            // the deferred-release anchor. Maps to None on the
             // legacy dumb fb, which needs no protection.
+            comp.note_flip_submitted(&self.name);
             self.flipped_parity = self.scan_fbs.iter().position(|&f| f == fb);
             super::scanout_share::note_scanned(self);
         }

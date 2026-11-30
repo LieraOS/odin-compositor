@@ -56,6 +56,14 @@ pub enum SettingsOp {
     SetSpatialParam { key: String, value: String },
     /// Remove one spatial-mode parameter (back to default).
     RemoveSpatialParam { key: String },
+    /// Push or replace a scene prop (a city object — the
+    /// provider owns its meaning entirely).
+    SetSceneProp {
+        id: String,
+        prop: crate::compositor::spatial::props::Prop,
+    },
+    /// Remove a scene prop.
+    RemoveSceneProp { id: String },
 }
 
 /// The compositor-side handle: snapshot + ops receiver +
@@ -90,6 +98,17 @@ impl SettingsBus {
     /// key was removed.
     pub fn spatial_changed(&self, key: &str, value: &str) {
         self.emit("SpatialParamChanged", (key, value));
+    }
+
+    /// PropActivated(id) — the user clicked a pushed scene
+    /// object; the provider decides what that means (fly to,
+    /// open, expand).
+    pub fn prop_activated(&self, id: &str) {
+        let conn = self.conn.clone();
+        let res = zbus::block_on(conn.emit_signal(None::<&str>, PATH, IFACE, "PropActivated", &id));
+        if let Err(e) = res {
+            warn!(error = %e, "prop-activated signal emit failed");
+        }
     }
 }
 
@@ -185,6 +204,35 @@ impl OdinSettings {
             .collect()
     }
 
+    /// Push or replace a scene prop — the city objects the
+    /// provider draws into the world (directory towers, slabs).
+    /// Fields: x,y,z anchor (centre-x / base-y / centre-z),
+    /// w,h,d extents, color=#rrggbb(aa) face tint,
+    /// edge=#rrggbb(aa) wireframe tint. Unknown fields pass.
+    async fn set_scene_prop(
+        &self,
+        id: &str,
+        fields: HashMap<String, String>,
+    ) -> zbus::fdo::Result<()> {
+        if id.is_empty() || id.len() > 128 {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "prop id must be 1..=128 chars".into(),
+            ));
+        }
+        let prop = crate::compositor::spatial::props::parse(&fields)
+            .map_err(zbus::fdo::Error::InvalidArgs)?;
+        self.enqueue(SettingsOp::SetSceneProp {
+            id: id.into(),
+            prop,
+        })
+    }
+
+    /// Remove a scene prop — a missing id is a no-op, not an
+    /// error (provider and compositor can disagree briefly).
+    async fn remove_scene_prop(&self, id: &str) -> zbus::fdo::Result<()> {
+        self.enqueue(SettingsOp::RemoveSceneProp { id: id.into() })
+    }
+
     /// Set one spatial parameter — empty value removes it.
     async fn set_spatial_param(&self, key: &str, value: &str) -> zbus::fdo::Result<()> {
         if key.is_empty() || key.len() > 128 || value.len() > 4096 {
@@ -218,6 +266,14 @@ impl OdinSettings {
         emitter: &zbus::object_server::SignalEmitter<'_>,
         key: &str,
         value: &str,
+    ) -> zbus::Result<()>;
+
+    /// Emitted when the user clicks a scene prop — the provider
+    /// reacts (fly-to, open, expand).
+    #[zbus(signal)]
+    async fn prop_activated(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        id: &str,
     ) -> zbus::Result<()>;
 }
 

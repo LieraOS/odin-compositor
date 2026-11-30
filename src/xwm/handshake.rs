@@ -79,13 +79,38 @@ pub fn drive_handshake(p: &mut Pending) -> Option<Xwm> {
         net_wm_state_max_horz: intern(&conn, "_NET_WM_STATE_MAXIMIZED_HORZ"),
         net_wm_state_hidden: intern(&conn, "_NET_WM_STATE_HIDDEN"),
     };
+    // The X core default cursor is the literal "X" glyph — every
+    // X11 window that never arms its own cursor inherits the root
+    // window's (Steam's dead zones). Load left_ptr from the cursor
+    // font and make it the root cursor so inheritance yields a
+    // normal arrow; X-side cursor changes keep forwarding on top.
+    let font = conn.generate_id().unwrap_or(0);
+    conn.open_font(font, b"cursor").ok();
+    let xcursor = conn.generate_id().unwrap_or(0);
+    conn.create_glyph_cursor(
+        xcursor,
+        font,
+        font,
+        68, // XC_left_ptr glyph index in the "cursor" font
+        68,
+        0,
+        0,
+        0,
+        u16::MAX,
+        u16::MAX,
+        u16::MAX,
+    )
+    .ok();
+    conn.close_font(font).ok();
     conn.change_window_attributes(
         root,
-        &ChangeWindowAttributesAux::new().event_mask(
-            EventMask::SUBSTRUCTURE_REDIRECT
-                | EventMask::SUBSTRUCTURE_NOTIFY
-                | EventMask::PROPERTY_CHANGE,
-        ),
+        &ChangeWindowAttributesAux::new()
+            .event_mask(
+                EventMask::SUBSTRUCTURE_REDIRECT
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE,
+            )
+            .cursor(xcursor),
     )
     .ok();
     // ICCCM manager selection: Xwayland deliberately leaves its

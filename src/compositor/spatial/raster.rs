@@ -6,11 +6,11 @@
 //! composite per-pixel through `CompState::composite`.
 //!
 //! Each item's screen→local homography is `model_inv · pv_inv`
-//! — the exact same transforms the Vulkan path pushes as
-//! constants, computed through the analytic inverses so the
-//! far/near ratio costs no precision. Rasterizing is a plain
-//! bbox scan: per pixel, unproject to the quad's local (u,v),
-//! inside-range pixels sample the surface or take the tint.
+//! — the same transforms the Vulkan path pushes as constants,
+//! computed through the analytic inverses so the far/near ratio
+//! costs no precision. Rasterizing is a plain bbox scan: per
+//! pixel, unproject to the quad's local (u,v); inside-range
+//! pixels sample the surface or take the tint.
 
 use super::math::*;
 use super::scene::SpatialScene;
@@ -19,8 +19,7 @@ use wayland_server::protocol::wl_surface;
 use wayland_server::Resource;
 
 /// A resolved surface source — raw buffer pixels plus the
-/// committed viewporter crop and alpha multiplier, mirroring
-/// what `draw_at` computes for the 2D path.
+/// viewporter crop, mirroring `draw_at` on the 2D path.
 struct Src<'a> {
     ptr: *const u8,
     len: usize,
@@ -398,6 +397,7 @@ mod tests {
             }],
             by_surf: HashMap::new(),
             slots: Vec::new(),
+            prop_slots: Vec::new(),
             pv_inv,
             eye,
             sky: [0.0, 0.0, 0.0, 1.0],

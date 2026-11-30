@@ -129,34 +129,41 @@ impl CompState {
 
 impl CompState {
     pub fn frame_done(&mut self, out_name: &str) {
-        // The present IS the latching deadline — fifo barriers
-        // clear and pacing-held attaches land here.
-        self.pacing_tick();
         self.present_feedback(out_name);
-        // Deferred buffer release — two presented frames of
-        // delay so the last frame still scanning an old dmabuf
-        // is off the CRTC before the client may rewrite it.
-        for b in self.release_ready.drain(..) {
-            if b.is_alive() {
-                b.release();
-            }
+        // The fifo/commit-timing latch runs on PRESENTED sweeps
+        // only — `frame_done` also lands from drains that
+        // presented nothing, and counting call sites instead of
+        // sweeps let a second output's presents fire the latch
+        // mid-frame.
+        if self.presented_sweep != self.release_sweep {
+            self.release_sweep = self.presented_sweep;
+            // The present IS the latching deadline — fifo
+            // barriers clear and pacing-held attaches land here.
+            self.pacing_tick();
         }
-        std::mem::swap(&mut self.release_ready, &mut self.release_next);
-        self.release_next.extend(self.pending_release.drain(..));
-        // Syncobj release points ride the identical staging —
-        // signaled two presented frames after their buffer left.
-        self.signal_releases();
-        let now = now_ms();
-        for surf in self
-            .order
-            .iter()
-            .chain(self.popups.iter().map(|p| &p.surf))
-            .chain(self.layers.iter().map(|l| &l.surf))
-        {
-            if let Some(sd) = surf.data::<SurfaceData>() {
-                let mut q = sd.frames.lock().unwrap();
-                for cb in q.drain(..) {
-                    cb.done(now);
+        // Buffer/syncobj releases are anchored on flip-completion
+        // events (`note_flip_landed`); this periodic drain only
+        // catches the age fallback and outputs that stopped
+        // presenting.
+        self.drain_releases();
+        // Frame callbacks fire once per sweep — the queue drains
+        // on the first `frame_done` that arrives, real or phantom,
+        // so clients keep pacing even on a sweep where their own
+        // output skipped its present.
+        if self.cb_sweep != self.sweep_no {
+            self.cb_sweep = self.sweep_no;
+            let now = now_ms();
+            for surf in self
+                .order
+                .iter()
+                .chain(self.popups.iter().map(|p| &p.surf))
+                .chain(self.layers.iter().map(|l| &l.surf))
+            {
+                if let Some(sd) = surf.data::<SurfaceData>() {
+                    let mut q = sd.frames.lock().unwrap();
+                    for cb in q.drain(..) {
+                        cb.done(now);
+                    }
                 }
             }
         }

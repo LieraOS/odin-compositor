@@ -179,6 +179,7 @@ impl Output {
         // reaches the screen — just pace the client.
         if self.direct_buf.as_ref() == Some(&buf_id) {
             let _ = comp.present_damage();
+            comp.presented_sweep = comp.sweep_no;
             comp.frame_done(&self.name);
             return true;
         }
@@ -205,6 +206,7 @@ impl Output {
         self.direct_buf = Some(buf_id.clone());
         super::scanout_share::note_direct(self);
         tracing::info!(output = %self.name, "client direct scanout: fullscreen surface owns the CRTC");
+        comp.presented_sweep = comp.sweep_no;
         comp.frame_done(&self.name);
         true
     }

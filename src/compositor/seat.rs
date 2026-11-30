@@ -115,19 +115,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CompState {
             surface,
             hotspot_x,
             hotspot_y,
-            ..
+            serial,
         } = request
         {
             // Only the client under the pointer may pick the
             // cursor — the protocol makes set_cursor valid only
             // while the pointer is over a surface of the
-            // requesting client. Without the gate a background
-            // client could hijack the pointer image.
-            if state
-                .focus
-                .as_ref()
-                .is_none_or(|f| !state.client_matches(f, Some(client.clone())))
-            {
+            // requesting client and ties the request to the
+            // serial of that enter. Without the gate a background
+            // client could hijack the pointer image. The cached
+            // `focus` is not the test: it trails the hit-test by
+            // a frame, so the valid proofs are the enter serial
+            // the client quotes or a fresh hit at the pointer
+            // position landing on one of its surfaces.
+            let entered = state
+                .last_enter_serial
+                .get(&client.id())
+                .is_some_and(|s| *s == serial);
+            if !entered && !state.ptr_over_client(client) {
                 static DENIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let n = DENIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 5 || n % 60 == 0 {

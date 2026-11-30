@@ -101,9 +101,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                         fb.discarded();
                     }
                 }
-                if let Some(old) = data.shown_buf.lock().unwrap().take() {
+                // `take` hoisted out of the `if let` scrutinee —
+                // the guard must drop BEFORE queue_release runs:
+                // scan_mask → surf_size re-locks shown_buf and
+                // deadlocks against a held guard.
+                let shown = data.shown_buf.lock().unwrap().take();
+                if let Some(old) = shown {
                     if old.is_alive() {
-                        state.pending_release.push(old);
+                        state.queue_release(surf, old);
                     }
                 }
                 // Explicit-sync teardown — a dying surface still
@@ -111,14 +116,14 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                 // buffer pool waits on it) and a pending stash
                 // a cleanup pass.
                 if let Some(pt) = data.release_of.lock().unwrap().take() {
-                    state.tsig_pending.push(pt);
+                    state.queue_release_pt(surf, pt);
                 }
                 if let Some(st) = data.sync_stash.lock().unwrap().take() {
                     if st.buf.is_alive() {
-                        state.pending_release.push(st.buf);
+                        state.queue_release(surf, st.buf);
                     }
                     if let Some(r) = st.rel {
-                        state.tsig_pending.push(r);
+                        state.queue_release_pt(surf, r);
                     }
                 }
                 state.sync_waiters.retain(|s| s.id() != surf.id());
@@ -234,7 +239,7 @@ impl CompState {
                     // the client's buffer pool must not wedge.
                     if let Some((old_buf, _)) = data.fifo_stash.lock().unwrap().take() {
                         if old_buf.is_alive() {
-                            state.pending_release.push(old_buf);
+                            state.queue_release(surf, old_buf);
                         }
                     }
                     *data.fifo_stash.lock().unwrap() = Some((buf.clone(), fifo_set));
@@ -242,7 +247,7 @@ impl CompState {
                 } else if ct_future == Some(true) {
                     if let Some((old_buf, ..)) = data.ct_stash.lock().unwrap().take() {
                         if old_buf.is_alive() {
-                            state.pending_release.push(old_buf);
+                            state.queue_release(surf, old_buf);
                         }
                     }
                     let (s, n) = ct_ts.unwrap();
@@ -276,12 +281,12 @@ impl CompState {
             // The displaced release point follows the same
             // deferred-signal staging — GPU provably done.
             if let Some(pt) = data.release_of.lock().unwrap().take() {
-                state.tsig_pending.push(pt);
+                state.queue_release_pt(surf, pt);
             }
             *data.release_of.lock().unwrap() = rel;
             if let Some(old) = prev {
                 if old.is_alive() && next_id != Some(old.id()) {
-                    state.pending_release.push(old);
+                    state.queue_release(surf, old);
                 }
             }
         }

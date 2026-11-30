@@ -253,11 +253,39 @@ impl CompState {
         };
         match zone {
             SsdZone::Close => {
+                self.title_press = None;
                 if let Some(tl) = sd.xdg_tl.lock().unwrap().as_ref() {
                     tl.close();
                 }
             }
             SsdZone::Title => {
+                // Double-click on the titlebar toggles maximize —
+                // the universal chrome gesture every desktop has.
+                // The second press must not start another move
+                // grab or the toggle would drag the window it
+                // just resized.
+                let now = std::time::Instant::now();
+                let dbl = self
+                    .title_press
+                    .as_ref()
+                    .is_some_and(|&(ref id, t, px, py)| {
+                        *id == surf.id()
+                            && now.duration_since(t).as_millis() < 400
+                            && (px as f64 - x).abs() < 8.0
+                            && (py as f64 - y).abs() < 8.0
+                    });
+                if dbl {
+                    self.title_press = None;
+                    let maxed = sd
+                        .tl_states
+                        .lock()
+                        .unwrap()
+                        .contains(&xdg_toplevel::State::Maximized);
+                    self.set_maximized_state(sd, !maxed);
+                    self.damage_everything();
+                    return true;
+                }
+                self.title_press = Some((surf.id(), now, x as i32, y as i32));
                 let (wx, wy) = *sd.pos.lock().unwrap();
                 self.grab = Some(super::seat::Grab {
                     surf,
@@ -269,6 +297,9 @@ impl CompState {
                 });
             }
             zone => {
+                // A press on any non-title zone ends a pending
+                // double-click window.
+                self.title_press = None;
                 let (wx, wy) = *sd.pos.lock().unwrap();
                 let (ww, wh) = self.surf_size(sd);
                 // Resizing flag on the toplevel like the
@@ -331,12 +362,13 @@ impl CompState {
     /// glyph is already up. A theme miss releases ownership so
     /// the default arrow returns instead of a stale zone glyph.
     fn set_cursor_named(&mut self, names: &[&str]) {
+        let px = self.cursor_px();
         for name in names {
-            let key = (name.to_string(), 24u32);
+            let key = (name.to_string(), px);
             let img = self
                 .cursor_cache
                 .entry(key)
-                .or_insert_with(|| crate::xcursor::load(name, 24))
+                .or_insert_with(|| crate::xcursor::load(name, px))
                 .clone();
             if let Some(img) = img {
                 if self.ssd_cursor.as_deref() == Some(*name) && self.cursor_img.is_some() {

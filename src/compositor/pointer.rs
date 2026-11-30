@@ -37,6 +37,13 @@ impl CompState {
                         }
                     }
                 }
+                // The leaving client's enter is revoked — drop
+                // its recorded serial so a late set_cursor or
+                // wp_cursor_shape request can't quote a dead
+                // enter as pointer ownership.
+                if let Some(c) = old.client() {
+                    self.last_enter_serial.remove(&c.id());
+                }
             }
             if let Some((new, lx, ly)) = &top {
                 let serial = self.next_serial_pub();
@@ -248,6 +255,12 @@ impl CompState {
             // click belongs to the compositor's frame, never to
             // the client surface inside it.
             if self.ssd_button(x, y) {
+                return;
+            }
+            // A pushed scene prop claims the left button first —
+            // the click becomes a PropActivated bus signal, never
+            // a client event or a camera grab.
+            if self.spatial_prop_press(button, x, y) {
                 return;
             }
             // Empty scene space claims the left button for the

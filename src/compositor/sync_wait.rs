@@ -14,10 +14,9 @@
 //!     (missing/conflicting points); the buffer is dropped.
 //!
 //! `sync_tick` polls stashes once per frame tick and lands
-//! ready buffers on-screen. `signal_releases` drains the
-//! deferred release-point queue next to wl_buffer.release —
-//! the same two-presented-frames discipline already proven
-//! for dmabuf flicker prevention.
+//! ready buffers on-screen. Displaced release points ride the
+//! same flip-completion-anchored queue as wl_buffer.release —
+//! see `release.rs` for the frontier discipline.
 
 use std::os::fd::AsFd;
 
@@ -144,10 +143,10 @@ impl CompState {
     fn stash_push(&mut self, surf: &wl_surface::WlSurface, data: &SurfaceData, st: SyncStash) {
         if let Some(old) = data.sync_stash.lock().unwrap().replace(st) {
             if old.buf.is_alive() {
-                self.pending_release.push(old.buf);
+                self.queue_release(surf, old.buf);
             }
             if let Some(r) = old.rel {
-                self.tsig_pending.push(r);
+                self.queue_release_pt(surf, r);
             }
         }
         if !self.sync_waiters.iter().any(|s| s.id() == surf.id()) {
@@ -162,12 +161,12 @@ impl CompState {
         let next_id = st.buf.id();
         let prev = data.shown_buf.lock().unwrap().replace(st.buf);
         if let Some(pt) = data.release_of.lock().unwrap().take() {
-            self.tsig_pending.push(pt);
+            self.queue_release_pt(surf, pt);
         }
         *data.release_of.lock().unwrap() = st.rel;
         if let Some(old) = prev {
             if old.is_alive() && old.id() != next_id {
-                self.pending_release.push(old);
+                self.queue_release(surf, old);
             }
         }
         // Force a full texture upload — the deferred attach must
@@ -260,16 +259,5 @@ impl CompState {
                 self.stash_apply(&surf, sd, st);
             }
         }
-    }
-
-    /// Called from `frame_done`: deferred release-point
-    /// signaling, two presented frames of delay — identical to
-    /// the wl_buffer.release discipline below it.
-    pub(crate) fn signal_releases(&mut self) {
-        for pt in self.tsig_ready.drain(..) {
-            pt.signal();
-        }
-        std::mem::swap(&mut self.tsig_ready, &mut self.tsig_next);
-        self.tsig_next.append(&mut self.tsig_pending);
     }
 }

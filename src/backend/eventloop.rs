@@ -278,6 +278,9 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             for crtc in flips {
                 if let Some(out) = state.outputs.iter_mut().find(|o| o.crtc == crtc) {
                     out.flip_pending = None;
+                    // The completed flip IS the release anchor —
+                    // the frame it replaced just left the CRTC.
+                    state.comp.note_flip_landed(&out.name);
                     out.frame_present(&mut state.comp, &mut state.input);
                     out.settle(&mut state.comp, &mut state.input);
                 }

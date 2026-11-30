@@ -381,7 +381,12 @@ pub fn run() -> Result<()> {
                 if let Some(ramp) = state.comp.as_ref().unwrap().gamma_lut("NESTED-1") {
                     crate::compositor::gamma::apply_gamma(px, w, &ramp, dmg.as_deref());
                 }
-                state.comp.as_mut().unwrap().frame_done("NESTED-1");
+                let comp = state.comp.as_mut().unwrap();
+                // The parent consumed the previous commit between
+                // ticks — same anchor a DRM page-flip event gives.
+                comp.note_flip_landed("NESTED-1");
+                comp.presented_sweep = comp.sweep_no;
+                comp.frame_done("NESTED-1");
             }
             // ODIN_NESTED_TEST — scripted run: two terminals, tiling
             // toggle, frame dump, exit. Pixel-checkable without a user.
@@ -391,6 +396,11 @@ pub fn run() -> Result<()> {
             surface.attach(Some(&frame.buf), 0, 0);
             surface.damage_buffer(0, 0, w as i32, h as i32);
             surface.commit();
+            // The commit is the in-flight flip — next tick's
+            // landed call marks its completion.
+            if let Some(comp) = state.comp.as_mut() {
+                comp.note_flip_submitted("NESTED-1");
+            }
         }
         conn.flush()?;
         // Push outbound wayland traffic to our clients.

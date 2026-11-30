@@ -210,7 +210,7 @@ impl CompState {
         let prev = data.shown_buf.lock().unwrap().replace(buf);
         if let Some(old) = prev {
             if old.is_alive() && old.id() != next_id {
-                self.pending_release.push(old);
+                self.queue_release(surf, old);
             }
         }
         {
