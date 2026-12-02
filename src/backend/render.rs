@@ -157,6 +157,9 @@ pub struct Output {
     /// flip replaces it. Closes the race where get_crtc still
     /// reports the previous buffer while the flip is in flight.
     pub(crate) flipped_parity: Option<usize>,
+    /// Consecutive scanout-invariant violation count — drives the
+    /// throttled race warning in frame().
+    pub(crate) scanout_mismatch: u32,
     /// Client dmabufs imported as scanout framebuffers — the
     /// direct-scanout path flips a lone fullscreen surface's own
     /// buffer straight to the CRTC, keyed by wl_buffer id.
@@ -501,14 +504,43 @@ impl Output {
         // writes it wedges the submission outright.
         let mut blocked = 0u8;
         if self.scan_fbs.len() == 3 {
-            if let Some(i) = self
+            let crtc_fb = self
                 .card
                 .get_crtc(self.crtc)
                 .ok()
-                .and_then(|i| i.framebuffer())
-                .and_then(|fb| self.scan_fbs.iter().position(|&f| f == fb))
-            {
+                .and_then(|i| i.framebuffer());
+            if let Some(i) = crtc_fb.and_then(|fb| self.scan_fbs.iter().position(|&f| f == fb)) {
                 blocked |= 1 << i;
+            }
+            // Invariant watchdog — the whole rotation safety rests
+            // on one assumption: with no flip in flight, the fb the
+            // CRTC scans IS scan_fbs[flipped_parity]. If the kernel
+            // reports a DIFFERENT scanout parity, rendering will
+            // target that scanned memory this very frame — the
+            // scanout race behind the wandering flicker. Throttled:
+            // one warn per output per 5 s, plus a recovery note.
+            if self.flip_pending.is_none() {
+                if let (Some(fp), Some(actual)) = (self.flipped_parity, crtc_fb) {
+                    let expected = self.scan_fbs.get(fp).copied();
+                    let actual_is_scanout = self.scan_fbs.iter().any(|&f| f == actual);
+                    if expected != Some(actual) && actual_is_scanout {
+                        let n = self.scanout_mismatch + 1;
+                        self.scanout_mismatch = n;
+                        if n == 1 || n % 60 == 0 {
+                            tracing::warn!(
+                                output = %self.name,
+                                count = n,
+                                "SCANOUT RACE: CRTC scans a parity the renderer treats as writable"
+                            );
+                        }
+                    } else if self.scanout_mismatch > 0 && expected == Some(actual) {
+                        tracing::info!(
+                            output = %self.name,
+                            "scanout parity invariant consistent again"
+                        );
+                        self.scanout_mismatch = 0;
+                    }
+                }
             }
             if let Some(i) = self.flipped_parity {
                 blocked |= 1 << i;

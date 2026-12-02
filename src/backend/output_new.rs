@@ -160,6 +160,7 @@ impl Output {
             scan_maps: Vec::new(),
             scanout_share: None,
             flipped_parity: None,
+            scanout_mismatch: 0,
             direct_fbs: Vec::new(),
             direct_buf: None,
             direct_dead: false,

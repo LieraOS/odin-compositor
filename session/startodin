@@ -84,6 +84,32 @@ if [ -z "${XDG_CONFIG_DIRS}" ]; then
     export XDG_CONFIG_DIRS
 fi
 
+# Cursor theme for X11 clients — libXcursor inside Xwayland
+# clients resolves XCURSOR_THEME/XCURSOR_SIZE only; there is no
+# xsettings daemon in a bare session to tell them otherwise.
+# Without these the lookup falls to the theme literally named
+# "default", which on Debian is an empty inheritance stub, and
+# every X11 program ends up with the tiny black core-font
+# glyphs. Wayland-native clients are unaffected — GTK reads
+# gsettings itself and wp_cursor_shape is resolved compositor-
+# side — which is why this only ever showed in X11 apps. Values
+# follow gsettings like the rest of the desktop, Adwaita/24 as
+# the safe default; both stay user-overridable.
+if [ -z "${XCURSOR_THEME}" ]; then
+    _ct=$(gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null | tr -d "'")
+    XCURSOR_THEME="${_ct:-Adwaita}"
+    export XCURSOR_THEME
+fi
+if [ -z "${XCURSOR_SIZE}" ]; then
+    _cs=$(gsettings get org.gnome.desktop.interface cursor-size 2>/dev/null)
+    case "${_cs}" in
+        ''|*[!0-9]*) _cs=24 ;;
+    esac
+    XCURSOR_SIZE="${_cs}"
+    export XCURSOR_SIZE
+fi
+unset _ct _cs
+
 # A session bus is mandatory for desktop clients — without it
 # taskbars, portals and settings daemons error out and every
 # dbus-activated app stalls on its activation timeout. Wrap the

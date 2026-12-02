@@ -59,13 +59,22 @@ pub struct HwCursor {
 
 impl HwCursor {
     pub fn new() -> Self {
+        // ODIN_NO_HWCURSOR=1 — diagnostic escape hatch: NVIDIA's
+        // legacy cursor plane is a known flicker suspect when it
+        // updates mid-scan alongside page flips. Dead from birth
+        // means the software-composited cursor path owns the
+        // pointer for the whole session, no probing at all.
+        let disabled = std::env::var("ODIN_NO_HWCURSOR").is_ok();
+        if disabled {
+            tracing::info!("hardware cursor plane disabled via ODIN_NO_HWCURSOR");
+        }
         Self {
             db: None,
             map_ptr: std::ptr::null_mut(),
             map_pitch: 0,
             size: (0, 0),
             active: false,
-            dead: false,
+            dead: disabled,
             gen: 0,
             shown: false,
         }

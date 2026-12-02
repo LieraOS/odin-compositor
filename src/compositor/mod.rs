@@ -738,8 +738,13 @@ impl CompState {
     /// Fire `done` on every queued frame callback — called by the
     /// backend right after a frame is presented.
     /// Key-repeat pump — backends call this once per frame tick.
-    /// Fires a synthetic press+release at the repeat rate while a
-    /// repeatable key is held (400ms delay, 25Hz repeat).
+    /// Repeats are synthetic PRESS events only (400ms delay, 25Hz):
+    /// the press-only chain is what tells clients the key is still
+    /// down. Emitting release pairs — the earlier behavior — made
+    /// every held key flutter up/down at the repeat rate, which
+    /// games read as the key being constantly let go: two steps,
+    /// then dead input until re-pressed. The real release arrives
+    /// exactly once, when the user actually lifts the key.
     pub fn repeat_tick(&mut self) {
         let (Some(key), Some(next)) = (self.repeat_key, self.repeat_next) else {
             return;
@@ -749,6 +754,5 @@ impl CompState {
         }
         self.repeat_next = Some(Instant::now() + std::time::Duration::from_millis(40));
         self.send_key(key, true);
-        self.send_key(key, false);
     }
 }

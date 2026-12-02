@@ -78,6 +78,7 @@ impl Output {
         self.crtc_set = false;
         self.last_fb = None;
         self.flipped_parity = None;
+        self.scanout_mismatch = 0;
         self.scan_tried = false;
         super::scanout_share::drop_entry(self);
         self.staged = None;
