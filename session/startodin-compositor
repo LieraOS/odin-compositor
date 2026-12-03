@@ -2,7 +2,7 @@
 # Start odin from a display manager / VT.
 # Owns the seat via libseat (seatd or logind).
 #
-# Usage: startodin [session-command]
+# Usage: startodin-compositor [session-command]
 #   The optional command runs once the compositor socket is live —
 #   passed through as `odin -S "<command>"` (the session-shell
 #   convention: a desktop shell or session launcher).
@@ -116,9 +116,9 @@ unset _ct _cs
 # compositor itself so every spawned client inherits the bus.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS}" ] && command -v dbus-run-session >/dev/null 2>&1; then
     if [ -n "$1" ]; then
-        exec dbus-run-session -- /usr/bin/startodin "$1"
+        exec dbus-run-session -- /usr/bin/startodin-compositor "$1"
     else
-        exec dbus-run-session -- /usr/bin/startodin
+        exec dbus-run-session -- /usr/bin/startodin-compositor
     fi
 fi
 
@@ -127,7 +127,7 @@ fi
 # XWayland display are known — the compositor publishes them
 # itself once they exist.
 if [ -n "$1" ]; then
-    exec /usr/bin/odin -S "$1" 2>>"$LOGDIR/stderr.log"
+    exec /usr/bin/odin-compositor -S "$1" 2>>"$LOGDIR/stderr.log"
 else
-    exec /usr/bin/odin 2>>"$LOGDIR/stderr.log"
+    exec /usr/bin/odin-compositor 2>>"$LOGDIR/stderr.log"
 fi

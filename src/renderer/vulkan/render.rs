@@ -78,14 +78,7 @@ impl Backend for VulkanBackend {
         }
         let mut imgs: Vec<scanout::ScanImg> = Vec::new();
         for p in planes {
-            match scanout::ScanImg::import(
-                &self.ctx,
-                &self.pipe,
-                p.fd.as_raw_fd(),
-                p.w,
-                p.h,
-                p.pitch,
-            ) {
+            match scanout::ScanImg::import(&self.ctx, p.fd.as_raw_fd(), p.w, p.h, p.pitch) {
                 Ok(i) => imgs.push(i),
                 Err(err) => {
                     tracing::warn!(?err, "scanout import failed — CPU-copy present stays");
@@ -253,6 +246,19 @@ impl Backend for VulkanBackend {
         }
         let cmd = self.target.cmds[self.cur];
         let ds_pool = self.target.ds_pools[self.cur];
+
+        // Adopt finished dmabuf imports before any surface draw:
+        // the layout transitions recorded here precede every
+        // sampling draw in submission order, and newly landed
+        // textures become available to the cache lookups below
+        // in the very same frame.
+        self.imp_worker.poll(
+            dev,
+            cmd,
+            &mut self.imp_cache,
+            &mut self.imp_bad,
+            &mut self.imp_retire,
+        );
         let t_upload = std::time::Instant::now();
 
         // Staging bump cursor — this parity's fence retired, so
@@ -484,9 +490,10 @@ impl Backend for VulkanBackend {
                 staging.as_deref_mut(),
                 dma.as_ref(),
                 &mut self.imp_cache,
+                &mut self.imp_worker,
+                &mut self.imp_surf,
                 &mut self.imp_bad,
                 &mut self.tex_retire,
-                &mut self.imp_retire,
                 item_surf.id(),
             )?;
             // Cooperative yield — keep input + cursor live
@@ -649,9 +656,10 @@ impl Backend for VulkanBackend {
                                 // practice — no dmabuf import.
                                 None,
                                 &mut self.imp_cache,
+                                &mut self.imp_worker,
+                                &mut self.imp_surf,
                                 &mut self.imp_bad,
                                 &mut self.tex_retire,
-                                &mut self.imp_retire,
                                 cur.id(),
                             )?;
                             cursor_done = true;
@@ -717,15 +725,11 @@ impl Backend for VulkanBackend {
                 cmd,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(self.pipe.render_pass)
-                    // Direct scanout: the imported dumb-BO image
-                    // receives the draw — the whole readback+drain
-                    // below is skipped and present only page-flips.
-                    .framebuffer(
-                        self.scan
-                            .as_ref()
-                            .map(|s| s[self.cur].fb)
-                            .unwrap_or(self.target.fb),
-                    )
+                    // The scene always renders into the device-local
+                    // color attachment at VRAM speed — even in direct
+                    // scanout mode, where a single transfer copy then
+                    // carries the damage into the imported dumb BO.
+                    .framebuffer(self.target.fb)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D {
@@ -845,11 +849,23 @@ impl Backend for VulkanBackend {
                 dev.cmd_draw(cmd, 6, 1, 0, 0);
             }
             dev.cmd_end_render_pass(cmd);
-            // In scanout mode the render pass already wrote the
-            // CRTC's buffer — draining it anywhere would be a pure
-            // copy of pixels nobody reads.
-            if self.scan.is_none() {
-                self.drain.record(
+            // Scanout mode: one transfer copy moves the damage
+            // from the VRAM color attachment into the CRTC's
+            // dumb BO — every byte crosses PCIe exactly once,
+            // instead of every draw pass touching host memory.
+            // Without scanout the drain fills the readback the
+            // CPU-copy present then pushes into the dumb BO.
+            match self.scan.as_mut() {
+                Some(scan) => scanout::record_scan_copy(
+                    dev,
+                    cmd,
+                    self.target.color.image,
+                    &mut scan[self.cur],
+                    w,
+                    h,
+                    cover_clip,
+                ),
+                None => self.drain.record(
                     dev,
                     cmd,
                     self.drain_ds[self.cur],
@@ -858,7 +874,7 @@ impl Backend for VulkanBackend {
                     w,
                     h,
                     cover_clip,
-                );
+                ),
             }
             dev.end_command_buffer(cmd)?;
             comp.stat_draw_ms = comp
@@ -940,6 +956,8 @@ impl Backend for VulkanBackend {
             // Failed-import marks die with their buffers — a
             // recycled id must get a fresh import attempt.
             self.imp_bad.retain(|id| live.contains(id));
+            // Surface fallback entries die with their surfaces.
+            self.imp_surf.retain(|id, _| live.contains(id));
             // Deferred retire — textures replaced this frame could
             // still be referenced by an in-flight submission's
             // descriptor set until the older parities retired.

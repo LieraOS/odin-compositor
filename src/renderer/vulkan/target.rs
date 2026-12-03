@@ -549,7 +549,12 @@ impl Target {
             ctx,
             w,
             h,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            // TRANSFER_SRC: the direct-scanout copy moves the
+            // finished frame out of this attachment into the
+            // imported dumb-BO image.
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
         let fb = unsafe {
             dev.create_framebuffer(

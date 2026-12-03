@@ -236,6 +236,100 @@ impl CompState {
     /// by the window's current position; fresh windows (pos 0,0)
     /// and windows straddling boundaries go to whichever output
     /// holds their center, falling back to primary.
+
+    /// Geometry-only variant of `surf_shown_on` for surfaces that
+    /// are not workspace-bound (layers, X11 override-redirect):
+    /// visible wherever their rect intersects the output bounds.
+    /// Minimized state does not apply to these types.
+    pub(crate) fn geo_shown_on(&self, surf: &wl_surface::WlSurface, out_name: &str) -> bool {
+        let Some(sd) = surf.data::<SurfaceData>() else {
+            return false;
+        };
+        let Some(out) = self.layout.outputs.get(out_name) else {
+            return false;
+        };
+        if !out.enabled {
+            return false;
+        }
+        let (px, py) = *sd.pos.lock().unwrap();
+        let (bw, bh) = sd
+            .shown_buf
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|b| b.data::<super::BufInfo>())
+            .map(|bi| (bi.w, bi.h))
+            .unwrap_or((0, 0));
+        if bw <= 0 || bh <= 0 {
+            // Sizeless but present — rather pace it than freeze it.
+            return true;
+        }
+        let (ox, oy) = (out.x, out.y);
+        let (ow, oh) = (out.mode.0 as i32, out.mode.1 as i32);
+        px + bw > ox && py + bh > oy && px < ox + ow && py < oy + oh
+    }
+
+    /// Whether `surf`'s pixels actually participate in the frame
+    /// `out_name` presents — the frame-callback visibility gate.
+    /// A surface counts when it is not minimized, lives on the
+    /// workspace this output currently shows, and its rect
+    /// intersects the output bounds. Everything else must NOT
+    /// receive frame callbacks from this output's present:
+    /// feeding them anyway paces clients whose content nobody
+    /// sees into continuous redraws — the self-sustaining
+    /// commit/present loop that burned double-digit CPU at idle.
+    pub(crate) fn surf_shown_on(&self, surf: &wl_surface::WlSurface, out_name: &str) -> bool {
+        let Some(sd) = surf.data::<SurfaceData>() else {
+            return false;
+        };
+        if sd.minimized.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let Some(out) = self.layout.outputs.get(out_name) else {
+            return false;
+        };
+        if !out.enabled {
+            return false;
+        }
+        // Workspace match — a window on another workspace never
+        // lands in this output's frame, no matter the geometry.
+        if *sd.ws.lock().unwrap() != out.ws {
+            return false;
+        }
+        // Geometry intersection — the draw position formula is
+        // scene()'s: pos minus CSD margin plus client offset.
+        // Exactness is irrelevant here; only a clear miss may
+        // exclude the surface, never a borderline overlap.
+        let (px, py) = *sd.pos.lock().unwrap();
+        let (gx, gy, gw, gh) = *sd.win_geom.lock().unwrap();
+        let (sx, sy) = *sd.offset.lock().unwrap();
+        let x = px - gx + sx;
+        let y = py - gy + sy;
+        let (mut w, mut h) = (gw, gh);
+        if w <= 0 || h <= 0 {
+            // No window geometry yet (unconfigured xdg) — fall
+            // back to the shown buffer's size.
+            let (bw, bh) = sd
+                .shown_buf
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|b| b.data::<super::BufInfo>())
+                .map(|bi| (bi.w, bi.h))
+                .unwrap_or((0, 0));
+            w = bw;
+            h = bh;
+        }
+        if w <= 0 || h <= 0 {
+            // Sizeless but mapped — treat as potentially visible
+            // rather than starving its callbacks forever.
+            return true;
+        }
+        let (ox, oy) = (out.x, out.y);
+        let (ow, oh) = (out.mode.0 as i32, out.mode.1 as i32);
+        x + w > ox && y + h > oy && x < ox + ow && y < oy + oh
+    }
+
     pub(crate) fn output_of(&self, surf: &wl_surface::WlSurface) -> Option<crate::wm::Output> {
         let sd = surf.data::<SurfaceData>()?;
         let (px, py) = *sd.pos.lock().unwrap();

@@ -77,7 +77,9 @@ impl CompState {
         // sync_output must carry THIS client's wl_output — every
         // client binds its own wl_output resource, and posting an
         // object from a different client is a fatal protocol bug.
-        let outs = self.outputs.clone();
+        // Borrowed, not cloned — the lookups below are immutable
+        // field reads that coexist with the surface iteration.
+        let outs = &self.outputs;
         let hz = self
             .layout
             .outputs
@@ -92,12 +94,20 @@ impl CompState {
         // defined against.
         let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let (sec, nsec) = (ts.tv_sec as u64, ts.tv_nsec as u32);
+        // Presentation feedback carries the same visibility gate
+        // as frame callbacks: a surface nobody presents on this
+        // output must not report a present that never happened.
+        let locked = self.session_locked();
         for surf in self
             .order
             .iter()
             .chain(self.popups.iter().map(|p| &p.surf))
             .chain(self.layers.iter().map(|l| &l.surf))
         {
+            if !locked && !self.surf_shown_on(surf, out_name) && !self.geo_shown_on(surf, out_name)
+            {
+                continue;
+            }
             let Some(sd) = surf.data::<SurfaceData>() else {
                 continue;
             };
@@ -146,19 +156,91 @@ impl CompState {
         // catches the age fallback and outputs that stopped
         // presenting.
         self.drain_releases();
-        // Frame callbacks fire once per sweep — the queue drains
-        // on the first `frame_done` that arrives, real or phantom,
-        // so clients keep pacing even on a sweep where their own
-        // output skipped its present.
-        if self.cb_sweep != self.sweep_no {
-            self.cb_sweep = self.sweep_no;
-            let now = now_ms();
-            for surf in self
-                .order
-                .iter()
-                .chain(self.popups.iter().map(|p| &p.surf))
-                .chain(self.layers.iter().map(|l| &l.surf))
-            {
+        // Frame callbacks fire per output, and only for surfaces
+        // whose pixels that output actually presents. The previous
+        // design drained every queue on the first frame_done of a
+        // sweep — minimized windows, hidden workspaces, surfaces
+        // on the other monitor all received pacing ticks, which
+        // dragged every client into continuous max-rate redraws;
+        // each redraw committed fresh damage and kept the loop
+        // alive on its own. The queues drain destructively, so a
+        // second frame_done inside one sweep is a no-op anyway.
+        let now = now_ms();
+        let locked = self.session_locked();
+        // Toplevels — workspace-bound, the dominant churn source.
+        for surf in self.order.iter() {
+            let show = if locked {
+                false
+            } else {
+                self.surf_shown_on(surf, out_name)
+            };
+            if show {
+                if let Some(sd) = surf.data::<SurfaceData>() {
+                    let mut q = sd.frames.lock().unwrap();
+                    for cb in q.drain(..) {
+                        cb.done(now);
+                    }
+                }
+            }
+        }
+        // Popups ride their parent's visibility — a popup over a
+        // shown window is part of that output's frame.
+        for p in self.popups.iter() {
+            let parent_shown = !locked && self.surf_shown_on(&p.parent, out_name);
+            if parent_shown {
+                if let Some(sd) = p.surf.data::<SurfaceData>() {
+                    let mut q = sd.frames.lock().unwrap();
+                    for cb in q.drain(..) {
+                        cb.done(now);
+                    }
+                }
+            }
+        }
+        // Layers are output-bound, not workspace-bound — the
+        // connector the layer anchored to decides, geometry is
+        // the fallback for unbound layers.
+        for l in self.layers.iter() {
+            let bound = l.output.as_ref().and_then(|lo| {
+                self.outputs
+                    .iter()
+                    .find(|(o, _)| o == lo)
+                    .map(|(_, n)| n.clone())
+            });
+            let show = if locked {
+                false
+            } else {
+                match bound {
+                    Some(n) => n == out_name,
+                    None => self.geo_shown_on(&l.surf, out_name),
+                }
+            };
+            if show {
+                if let Some(sd) = l.surf.data::<SurfaceData>() {
+                    let mut q = sd.frames.lock().unwrap();
+                    for cb in q.drain(..) {
+                        cb.done(now);
+                    }
+                }
+            }
+        }
+        // X11 override-redirect windows float like popups but
+        // carry their own geometry.
+        if !locked {
+            for surf in self.xpopups.iter() {
+                if self.geo_shown_on(surf, out_name) {
+                    if let Some(sd) = surf.data::<SurfaceData>() {
+                        let mut q = sd.frames.lock().unwrap();
+                        for cb in q.drain(..) {
+                            cb.done(now);
+                        }
+                    }
+                }
+            }
+        }
+        // Session-lock surfaces are the only ones presented while
+        // locked — they pace normally.
+        if locked {
+            for surf in self.lock_surfaces() {
                 if let Some(sd) = surf.data::<SurfaceData>() {
                     let mut q = sd.frames.lock().unwrap();
                     for cb in q.drain(..) {

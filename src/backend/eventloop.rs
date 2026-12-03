@@ -150,15 +150,27 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // (and one accumulated relative-motion) per frame;
             // raw libinput rates would flood client repaints.
             state.comp.flush_motion();
-            // Dead-client sweep every tick — a client that dies
-            // between input events must not leave its surfaces
-            // rendered as ghosts on the scene.
-            state.comp.prune_dead();
+            // Dead-client sweep — rate-limited to 250 ms. Running
+            // it per tick walked every object list dozens of times
+            // per second and topped the idle CPU profile; client
+            // death is rare enough that a quarter-second sweep
+            // cadence costs nothing in routing correctness.
+            if state.comp.pruned_at.elapsed().as_millis() >= 250 {
+                state.comp.pruned_at = std::time::Instant::now();
+                state.comp.prune_dead();
+            }
             // Idle notifications + session-lock liveness — the
             // tick fires even when the scene is completely still.
             state.comp.idle_tick();
             state.comp.lock_tick();
-            state.comp.ws_sync();
+            // Workspace protocol diff — throttled: it rebuilds
+            // and compares the whole workspace/output state per
+            // call, and panel-visible freshness beyond 100 ms is
+            // imperceptible.
+            if state.comp.ws_synced_at.elapsed().as_millis() >= 100 {
+                state.comp.ws_synced_at = std::time::Instant::now();
+                state.comp.ws_sync();
+            }
             // Fenced attaches: stashed buffers whose acquire
             // fence (explicit syncobj point or implicit dmabuf
             // fence) signaled since the last tick land on-screen.
@@ -277,6 +289,24 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             }
             for crtc in flips {
                 if let Some(out) = state.outputs.iter_mut().find(|o| o.crtc == crtc) {
+                    // Completion ordinals pair in strict FIFO with
+                    // submissions — one event is one completed flip.
+                    out.flip_completed += 1;
+                    // The event belongs to the pending flip only
+                    // when the completion counter reaches its
+                    // ordinal. A late event from a flip the watchdog
+                    // already wrote off lands below the pending
+                    // ordinal and is dropped here — before ordinals,
+                    // it used to clear the newer flip's pending
+                    // state and the bookkeeping cascaded into
+                    // multi-second freezes.
+                    let current = matches!(
+                        out.flip_pending,
+                        Some((_, ordinal)) if out.flip_completed >= ordinal
+                    );
+                    if !current {
+                        continue;
+                    }
                     out.flip_pending = None;
                     // The completed flip IS the release anchor —
                     // the frame it replaced just left the CRTC.

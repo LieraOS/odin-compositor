@@ -79,7 +79,20 @@ pub struct Output {
     /// denial storm, so the kernel's own signal gates retries.
     /// The Instant is a watchdog: a driver that eats the event
     /// unsticks after 500 ms instead of freezing the output.
-    pub(crate) flip_pending: Option<std::time::Instant>,
+    /// Pending page flip — the submission instant plus its
+    /// ordinal. Events complete flips in strict per-CRTC FIFO
+    /// order (the kernel serializes one pending flip per CRTC),
+    /// so an event only clears this flip when the completion
+    /// counter has reached its ordinal — a late event from an
+    /// already-forgotten flip can no longer clear the pending
+    /// state of a newer one (the freeze-cascade mechanism).
+    pub(crate) flip_pending: Option<(std::time::Instant, u64)>,
+    /// Flips submitted on this output — the ordinal stamped
+    /// into `flip_pending` at submission time.
+    pub(crate) flip_submitted: u64,
+    /// Flip completions accounted for this output — advanced
+    /// by kernel events and by the watchdog's loss accounting.
+    pub(crate) flip_completed: u64,
     pub(crate) crtc_set: bool,
     /// The render backend — vulkan/cpu chosen at creation;
     /// produces the packed BGRA frame this output presents.
@@ -98,6 +111,8 @@ pub struct Output {
     /// the output at the last flipped fb; counted so a stall is
     /// visible in the log instead of silently swallowing frames.
     pub(crate) flip_denials: u32,
+    /// Per-output presentation counters for the periodic stats log.
+    pub(crate) stats: super::output_stats::OutputStats,
     /// Set when modesetting is permanently denied — the event loop
     /// exits cleanly so the display manager takes back over
     /// instead of the user facing a dead black screen.

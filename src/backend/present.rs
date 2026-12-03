@@ -103,6 +103,12 @@ impl Output {
                 self.presented_seq = seq;
                 comp.presented_sweep = comp.sweep_no;
                 comp.frame_done(&self.name);
+                self.stats.record(
+                    &self.name,
+                    clip.is_some(),
+                    self.flip_denials,
+                    self.direct_buf.is_some(),
+                );
                 return true;
             }
             return false;
@@ -240,6 +246,12 @@ impl Output {
         // Clients' frame callbacks fire on the present — the same
         // pacing semantics as the nested backend.
         comp.frame_done(&self.name);
+        self.stats.record(
+            &self.name,
+            clip.is_some(),
+            self.flip_denials,
+            self.direct_buf.is_some(),
+        );
         true
     }
 
@@ -320,11 +332,17 @@ impl Output {
             // what keeps the offer retry path honest instead of
             // spraying the EBUSY ioctls this used to log; the
             // watchdog unsticks a driver that ate the event.
-            if let Some(since) = self.flip_pending {
+            if let Some((since, ordinal)) = self.flip_pending {
                 if since.elapsed().as_millis() < 500 {
                     return false;
                 }
                 self.flip_pending = None;
+                // The event is lost but the flip did complete —
+                // account it in the pairing so the completion
+                // counter never falls behind the submission
+                // ordinals, or every later flip's event matching
+                // shifts out of sync permanently.
+                self.flip_completed = self.flip_completed.max(ordinal);
                 // The event is gone but the flip DID land (the
                 // CRTC moved on) — advance the release frontier
                 // or queued buffers would wait forever.
@@ -390,7 +408,8 @@ impl Output {
             }
             self.flip_denials = 0;
             self.last_fb = Some(fb);
-            self.flip_pending = Some(std::time::Instant::now());
+            self.flip_submitted += 1;
+            self.flip_pending = Some((std::time::Instant::now(), self.flip_submitted));
             // The flip is in flight — its parity is untouchable
             // until a newer flip lands, and its kernel event is
             // the deferred-release anchor. Maps to None on the

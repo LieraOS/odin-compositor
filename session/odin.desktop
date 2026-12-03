@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Odin
+Name=Odin-Kompositor
 Comment=Odin Wayland compositor session
-Exec=/usr/bin/startodin
+Exec=/usr/bin/startodin-compositor
 Type=Application
 DesktopNames=odin

@@ -6,7 +6,8 @@
 
 use super::context;
 use super::target::Tex;
-use super::{import, upload, upload_dma, ImpTex, OutputSpec};
+use super::import_worker::ImportWorker;
+use super::{upload, upload_dma, ImpTex, OutputSpec};
 use crate::compositor::shm::DmaRef;
 use anyhow::Result;
 use ash::vk;
@@ -138,12 +139,18 @@ pub(super) fn queue_draw(
     // before falling back to the mmap'd upload path.
     dma: Option<&DmaRef>,
     imp: &mut std::collections::HashMap<wayland_server::backend::ObjectId, ImpTex>,
+    imp_worker: &mut ImportWorker,
+    // Surface → last drawn buffer id, for the never-invisible
+    // fallback while a fresh import is in flight.
+    imp_surf: &mut std::collections::HashMap<
+        wayland_server::backend::ObjectId,
+        wayland_server::backend::ObjectId,
+    >,
     imp_bad: &mut std::collections::HashSet<wayland_server::backend::ObjectId>,
     // Replaced textures land here — destroyed/re-pooled only at
     // the retirement sweep so an in-flight submission's descriptor
     // set never points at freed memory.
     tex_retire: &mut Vec<Tex>,
-    imp_retire: &mut Vec<Tex>,
     // The drawing surface's id — the shm texture cache keys on
     // it, NOT the wl_buffer id: the texture mirrors the last
     // shown frame, so commit damage (a frame diff by spec) can
@@ -166,42 +173,41 @@ pub(super) fn queue_draw(
                 })
                 .unwrap_or(true);
             if need_new && !imp_bad.contains(&buf_id) {
-                match import::import_dma_tex(ctx, cmd, d, sw.max(0) as u32, sh.max(0) as u32) {
-                    Ok(tex) => {
-                        let old = imp.insert(
-                            buf_id.clone(),
-                            ImpTex {
-                                tex,
-                                fd: d.fd.as_raw_fd(),
-                            },
-                        );
-                        if let Some(old) = old {
-                            // Defer — an in-flight submission may
-                            // still sample the replaced import.
-                            imp_retire.push(old.tex);
-                        }
-                    }
-                    Err(e) => {
-                        // A failed import leaves tiled buffers
-                        // undrawable (no CPU map) — the surface
-                        // vanishes. Log it once per modifier so a
-                        // broken import path is visible, not silent.
-                        tracing::warn!(
-                            modifier = d.modifier,
-                            w = sw,
-                            h = sh,
-                            err = %e,
-                            "dmabuf import failed — surface may be blank"
-                        );
-                        imp_bad.insert(buf_id.clone());
-                    }
-                }
+                // Import creation runs on the worker thread —
+                // 5-14 ms per buffer must never stall this frame.
+                // Until the finished texture lands in the cache
+                // (adopted at frame start), the draw falls through
+                // to the mmap'd upload path below: same pixels,
+                // just not zero-copy yet.
+                imp_worker.request(&buf_id, d, sw.max(0) as u32, sh.max(0) as u32);
             }
             if let Some(it) = imp.get(&buf_id) {
+                // This texture is what the surface shows now —
+                // remember it as the fallback frame for future
+                // in-flight commits.
+                imp_surf.insert(surf_key.clone(), buf_id.clone());
                 let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, it.tex.view)?;
                 push_draw(draws, spec, geo, ds, uv, alpha);
                 return Ok(());
             }
+            // The fresh commit's import is still on the worker.
+            // A compositor surface shows its previous frame or
+            // its new frame — never nothing: draw the texture
+            // this surface last landed, if it is still cached.
+            // The one-frame-stale pixels are imperceptible; an
+            // invisible window is not. The fallback's buffer id
+            // joins the live set so the eviction sweep cannot
+            // reap the texture out from under this very draw.
+            if let Some(prev) = imp_surf.get(&surf_key).cloned() {
+                if let Some(it) = imp.get(&prev) {
+                    live.insert(prev);
+                    let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, it.tex.view)?;
+                    push_draw(draws, spec, geo, ds, uv, alpha);
+                    return Ok(());
+                }
+            }
+            // Genuinely new surface (or its fallback already
+            // evicted) and no CPU view — nothing to draw yet.
             // Import refused → drop into the mmap'd path below.
         }
         // No CPU view and no imported texture — nothing to draw.

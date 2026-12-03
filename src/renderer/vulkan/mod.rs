@@ -11,6 +11,7 @@ pub(crate) mod context;
 pub(crate) mod drain;
 pub(crate) mod draw;
 pub(crate) mod import;
+pub(crate) mod import_worker;
 mod pipeline;
 pub(crate) mod render;
 mod scanout;
@@ -105,6 +106,21 @@ pub struct VulkanBackend {
     /// vkCreateImage refusal shouldn't cost a driver call every
     /// single frame; they draw via the mmap'd fallback instead.
     pub(crate) imp_bad: std::collections::HashSet<wayland_server::backend::ObjectId>,
+    /// Background dmabuf import worker — image creation costs
+    /// 5-14 ms per buffer on this driver, so it runs off the
+    /// render thread; finished imports are adopted per frame.
+    pub(crate) imp_worker: import_worker::ImportWorker,
+    /// Per-surface import fallback — which wl_buffer's texture
+    /// the surface last actually drew. While a fresh commit's
+    /// import is still in flight on the worker, the surface
+    /// keeps drawing this last-landed frame: a compositor
+    /// surface shows its previous content or its new content,
+    /// never nothing. Pruned by the same live-set sweep as the
+    /// texture caches.
+    pub(crate) imp_surf: std::collections::HashMap<
+        wayland_server::backend::ObjectId,
+        wayland_server::backend::ObjectId,
+    >,
     /// Textures replaced mid-frame — a previously submitted
     /// command buffer can still sample them through its
     /// descriptor set, so they return to the pool (or die) only
@@ -123,10 +139,11 @@ pub struct VulkanBackend {
     /// handed to the present path — the index matching the
     /// `dma_planes`/`scan_fbs` arrays for direct scanout.
     pub(crate) last_out: Option<usize>,
-    /// Imported scanout targets — dumb-BO dmabufs bound as
-    /// render-pass framebuffers, one per parity. `Some` means
-    /// the render pass draws straight into scanout memory and
-    /// the drain+readback is skipped entirely.
+    /// Imported scanout copy targets — dumb-BO dmabufs, one per
+    /// parity. `Some` means the finished frame reaches scanout
+    /// memory through a single transfer copy out of the VRAM
+    /// color attachment, and the drain+readback CPU path is
+    /// skipped entirely.
     pub(crate) scan: Option<[scanout::ScanImg; PARITIES]>,
     /// Shared host-memory arena — surface upload textures bind
     /// slots out of one permanent allocation instead of paying
@@ -190,6 +207,15 @@ impl VulkanBackend {
             staging = staging.len(),
             "vulkan backend ready"
         );
+        // Spawn the import worker before the struct literal moves
+        // ctx — the device clone is cheap and the ext flags are
+        // snapshot booleans, so the worker never borrows the context.
+        let imp_worker = import_worker::ImportWorker::spawn(
+            ctx.device.clone(),
+            ctx.has_modifier_ext,
+            ctx.has_dma_buf_ext,
+        );
+
         Ok(Self {
             ctx,
             pipe,
@@ -205,6 +231,8 @@ impl VulkanBackend {
             tex_cache: std::collections::HashMap::new(),
             fill_texs: std::collections::HashMap::new(),
             tex_pool: std::collections::HashMap::new(),
+            imp_worker,
+            imp_surf: std::collections::HashMap::new(),
             imp_cache: std::collections::HashMap::new(),
             imp_bad: std::collections::HashSet::new(),
             tex_retire: Vec::new(),
@@ -220,6 +248,11 @@ impl VulkanBackend {
 
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
+        // The import worker dies first: joining it guarantees no
+        // thread still touches the device when the teardown below
+        // starts destroying images, and its shutdown drains and
+        // destroys completed-but-unadopted imports — no leaks.
+        self.imp_worker.shutdown(&self.ctx.device);
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
         }

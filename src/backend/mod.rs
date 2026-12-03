@@ -17,6 +17,7 @@ pub mod nested_frame;
 pub mod nested_selftest;
 pub(crate) mod outcfg;
 pub(crate) mod output_new;
+pub mod output_stats;
 pub(crate) mod present;
 pub(crate) mod primary_hint;
 pub mod render;

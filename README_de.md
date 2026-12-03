@@ -106,17 +106,17 @@ cargo build --release
 ### 2. Session-Dateien installieren
 
 ```sh
-sudo install -Dm755 target/release/odin /usr/bin/odin
-sudo install -Dm755 session/startodin /usr/bin/startodin
+sudo install -Dm755 target/release/odin-compositor /usr/bin/odin-compositor
+sudo install -Dm755 session/startodin-compositor /usr/bin/startodin-compositor
 sudo install -Dm644 session/odin.desktop \
     /usr/share/wayland-sessions/odin.desktop
 ```
 
-`startodin` nimmt die Session-Shell entgegen, die gestartet
+`startodin-compositor` nimmt die Session-Shell entgegen, die gestartet
 wird, sobald der Compositor läuft — die mitgelieferte
 Desktop-Datei fährt eine nackte Session (nur Compositor);
 Desktop-Umgebungen übergeben ihr eigenes Session-Kommando,
-z.B. `startodin my-session`. Ausloggen, im Display-Manager
+z.B. `startodin-compositor my-session`. Ausloggen, im Display-Manager
 **Odin** wählen, einloggen.
 
 Gut zu wissen vor dem ersten Versuch:

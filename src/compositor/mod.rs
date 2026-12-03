@@ -384,13 +384,19 @@ pub struct CompState {
     /// on — real presents only, never phantom `frame_done`
     /// calls from drains that presented nothing.
     pub release_sweep: u64,
-    /// The sweep whose frame callbacks already fired — caps
-    /// `cb.done` at once per sweep even when several presents
-    /// and phantom drains land `frame_done` repeatedly.
-    pub cb_sweep: u64,
     /// Presentation sequence — one number per presented frame,
     /// reported through wp_presentation_feedback.presented.
     pub present_seq: u64,
+    /// Last `ws_sync` diff pass — throttled like `pruned_at`:
+    /// workspace panels need 100 ms freshness, not per-tick.
+    pub ws_synced_at: std::time::Instant,
+    /// Last time `prune_dead` swept the object lists. The sweep
+    /// walks every surface/seat/selection list and was running
+    /// on every event-loop tick — the single hottest function in
+    /// the idle profile. Client death is rare; a 250 ms cadence
+    /// is invisible to routing correctness and drops the cost to
+    /// noise. Instant::now at boot makes the first tick sweep.
+    pub pruned_at: std::time::Instant,
     /// Frame accounting for render-path diagnostics — counted
     /// per present sweep and logged periodically at debug level
     /// so a full-damage storm shows up in the log instead of

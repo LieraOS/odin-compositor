@@ -35,7 +35,12 @@ ash = "0.38"
 wayland-protocols-misc = { version = "0.3.12", features = ["client", "server"] }
 zbus = "6.4"
 
+[[bin]]
+name = "odin-compositor"
+path = "src/main.rs"
+
 [package.metadata.deb]
+name = "odin-compositor"
 maintainer = "Jörg Schröder <projekt@lieraos.local>"
 section = "x11"
 priority = "optional"
@@ -45,14 +50,18 @@ depends = "$auto"
 # "Odin" entry would present it as a second desktop environment. Standalone
 # installs can copy session/odin.desktop into /usr/share/wayland-sessions.
 assets = [
-    ["target/release/odin", "usr/bin/odin", "755"],
-    ["session/startodin", "usr/bin/startodin", "755"],
+    ["target/release/odin-compositor", "usr/bin/odin-compositor", "755"],
+    ["session/startodin-compositor", "usr/bin/startodin-compositor", "755"],
     ["session/odin-portals.conf", "usr/share/xdg-desktop-portal/odin-portals.conf", "644"],
 ]
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# Measurement profile: line tables + symbols stay in the binary so
+# perf attributes real workloads to functions. Zero runtime cost;
+# the packaging strip step is skipped for measurement builds.
+debug = 1
 
 [build-dependencies]
 naga = { version = "30.0.1", features = ["glsl-in", "spv-out", "wgsl-in"] }

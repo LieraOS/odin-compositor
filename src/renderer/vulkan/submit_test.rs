@@ -386,117 +386,143 @@ pub fn render_probe(card_fd: RawFd) -> Result<String> {
             .buffer_to_prime_fd(db.handle(), libc::O_CLOEXEC as u32)
             .context("prime fd")?;
         use std::os::fd::AsRawFd;
-        let scan = super::scanout::ScanImg::import(&ctx, &pipe, fd.as_raw_fd(), w, h, pitch)
+        let mut scan = super::scanout::ScanImg::import(&ctx, fd.as_raw_fd(), w, h, pitch)
             .context("scan import")?;
-        let draw_into_scan = |extra: Option<&Tex>| -> Result<f64> {
-            let ds = super::upload::alloc_ds(dev, &pipe, pipe.ds_pool, warm.view)?;
-            let dses = match extra {
-                Some(t) => vec![
-                    ds,
-                    super::upload::alloc_ds(dev, &pipe, pipe.ds_pool, t.view)?,
-                ],
-                None => vec![ds],
-            };
-            unsafe {
-                dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-                dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
-                let clear = vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.0, 0.0, 0.0, 1.0],
-                    },
+        // The probe mirrors the production path: render into a
+        // device-local color target, then transfer-copy the
+        // damage into the imported scanout image.
+        let color = Tex::new(
+            &ctx,
+            w,
+            h,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .context("probe color target")?;
+        let color_fb = unsafe {
+            dev.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(pipe.render_pass)
+                    .attachments(std::slice::from_ref(&color.view))
+                    .width(w)
+                    .height(h)
+                    .layers(1),
+                None,
+            )
+        }
+        .context("probe color fb")?;
+        let draw_into_scan =
+            |scan: &mut super::scanout::ScanImg, extra: Option<&Tex>| -> Result<f64> {
+                let ds = super::upload::alloc_ds(dev, &pipe, pipe.ds_pool, warm.view)?;
+                let dses = match extra {
+                    Some(t) => vec![
+                        ds,
+                        super::upload::alloc_ds(dev, &pipe, pipe.ds_pool, t.view)?,
+                    ],
+                    None => vec![ds],
                 };
-                dev.cmd_begin_render_pass(
-                    cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(pipe.render_pass)
-                        .framebuffer(scan.fb)
-                        .render_area(vk::Rect2D {
+                unsafe {
+                    dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                    dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+                    let clear = vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 1.0],
+                        },
+                    };
+                    dev.cmd_begin_render_pass(
+                        cmd,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(pipe.render_pass)
+                            .framebuffer(color_fb)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: w,
+                                    height: h,
+                                },
+                            })
+                            .clear_values(std::slice::from_ref(&clear)),
+                        vk::SubpassContents::INLINE,
+                    );
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline);
+                    dev.cmd_set_viewport(
+                        cmd,
+                        0,
+                        &[vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: w as f32,
+                            height: h as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }],
+                    );
+                    dev.cmd_set_scissor(
+                        cmd,
+                        0,
+                        &[vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D {
                                 width: w,
                                 height: h,
                             },
-                        })
-                        .clear_values(std::slice::from_ref(&clear)),
-                    vk::SubpassContents::INLINE,
-                );
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline);
-                dev.cmd_set_viewport(
-                    cmd,
-                    0,
-                    &[vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: w as f32,
-                        height: h as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                dev.cmd_set_scissor(
-                    cmd,
-                    0,
-                    &[vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: w,
-                            height: h,
-                        },
-                    }],
-                );
-                for (i, ds) in dses.iter().enumerate() {
-                    let ndc = [-1.0f32 + i as f32, -1.0, 0.0 + i as f32, 1.0];
-                    let mut pc = [0f32; 8];
-                    pc[..4].copy_from_slice(&ndc);
-                    pc[4..].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-                    let bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
-                    dev.cmd_push_constants(
-                        cmd,
-                        pipe.layout,
-                        vk::ShaderStageFlags::VERTEX,
-                        0,
-                        bytes,
+                        }],
                     );
-                    dev.cmd_push_constants(
-                        cmd,
-                        pipe.layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        32,
-                        &1.0f32.to_le_bytes(),
-                    );
-                    dev.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipe.layout,
-                        0,
-                        &[*ds],
-                        &[],
-                    );
-                    dev.cmd_draw(cmd, 6, 1, 0, 0);
+                    for (i, ds) in dses.iter().enumerate() {
+                        let ndc = [-1.0f32 + i as f32, -1.0, 0.0 + i as f32, 1.0];
+                        let mut pc = [0f32; 8];
+                        pc[..4].copy_from_slice(&ndc);
+                        pc[4..].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+                        let bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 32);
+                        dev.cmd_push_constants(
+                            cmd,
+                            pipe.layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            bytes,
+                        );
+                        dev.cmd_push_constants(
+                            cmd,
+                            pipe.layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            32,
+                            &1.0f32.to_le_bytes(),
+                        );
+                        dev.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipe.layout,
+                            0,
+                            &[*ds],
+                            &[],
+                        );
+                        dev.cmd_draw(cmd, 6, 1, 0, 0);
+                    }
+                    dev.cmd_end_render_pass(cmd);
+                    super::scanout::record_scan_copy(dev, cmd, color.image, scan, w, h, None);
+                    dev.end_command_buffer(cmd)?;
+                    let t = Instant::now();
+                    let c = [cmd];
+                    dev.queue_submit(
+                        ctx.queue,
+                        &[vk::SubmitInfo::default().command_buffers(&c)],
+                        fence,
+                    )?;
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    dev.wait_for_fences(&[fence], true, 2_000_000_000)?;
+                    dev.reset_fences(&[fence])?;
+                    Ok(ms)
                 }
-                dev.cmd_end_render_pass(cmd);
-                dev.end_command_buffer(cmd)?;
-                let t = Instant::now();
-                let c = [cmd];
-                dev.queue_submit(
-                    ctx.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&c)],
-                    fence,
-                )?;
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                dev.wait_for_fences(&[fence], true, 2_000_000_000)?;
-                dev.reset_fences(&[fence])?;
-                Ok(ms)
-            }
-        };
+            };
         for round in 0..4u32 {
-            let ms = draw_into_scan(None)?;
+            let ms = draw_into_scan(&mut scan, None)?;
             let cold = Tex::new_host_in(&ctx, &mut arena, 1600, 900, vk::ImageUsageFlags::SAMPLED)?;
-            let cms = draw_into_scan(Some(&cold))?;
+            let cms = draw_into_scan(&mut scan, Some(&cold))?;
             cold.destroy(dev, Some(&mut arena));
             out.push_str(&format!("scan{round}: warm={ms:.2}ms cold={cms:.2}ms\n"));
         }
         let _ = file.destroy_dumb_buffer(db);
+        unsafe { dev.destroy_framebuffer(color_fb, None) };
+        color.destroy(dev, None);
         drop(scan);
     }
     warm.destroy(dev, Some(&mut arena));

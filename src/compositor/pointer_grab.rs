@@ -11,6 +11,11 @@ use wayland_server::Resource;
 use super::seat::GrabKind;
 use super::{CompState, SurfaceData};
 
+/// Border and shadow margin around a dragged window's footprint —
+/// the damage rect must cover what the window draws outside its
+/// geometry, or the old outline stays on screen.
+const MOVE_DAMAGE_PAD: i32 = 32;
+
 impl CompState {
     pub(crate) fn grab_motion(&mut self, x: f64, y: f64) -> bool {
         enum K {
@@ -42,6 +47,7 @@ impl CompState {
         match kind {
             K::Move(dx, dy) => {
                 let pos = ((x - dx) as i32, (y - dy) as i32);
+                let old_pos = *sd.pos.lock().unwrap();
                 *sd.pos.lock().unwrap() = pos;
                 // Forensics: a grabbed window whose footprint
                 // leaves every output is the "window vanished"
@@ -67,9 +73,21 @@ impl CompState {
                 if !on_any {
                     tracing::warn!(?pos, ?ww, ?wh, dx, dy, "grab moved window off all outputs");
                 }
-                // A dragged window invalidates its whole old and
-                // new footprint — client damage never covers that.
-                self.damage_everything();
+                // A dragged window invalidates its old and new
+                // footprint, padded for borders and shadows that sit
+                // outside the geometry. Only those rects are damaged:
+                // a full-screen invalidation per motion step forced
+                // every output to recomposite the whole frame for the
+                // entire drag, flickering the monitor not under the
+                // window.
+                for p in [old_pos, pos] {
+                    self.damage.push((
+                        p.0 - MOVE_DAMAGE_PAD,
+                        p.1 - MOVE_DAMAGE_PAD,
+                        ww + 2 * MOVE_DAMAGE_PAD,
+                        wh + 2 * MOVE_DAMAGE_PAD,
+                    ));
+                }
                 // Popups follow their parent automatically at draw.
                 // X windows: the X side owns its own coordinates —
                 // push our placement back or it desyncs.

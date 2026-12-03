@@ -2,45 +2,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Direct-scanout import — a DRM dumb buffer's dmabuf fd becomes
-//! a Vulkan LINEAR image the render pass draws into directly.
+//! a Vulkan LINEAR image the finished frame is copied into.
 //!
 //! Import direction, deliberately: the DRM driver allocates
 //! scanout memory in its own domain, so the framebuffer is
 //! CRTC-compatible by construction. Exporting Vulkan host
 //! memory the other way fails at `set_crtc` on drivers whose
 //! display engine can't scan generic system memory (observed:
-//! EINVAL on NVIDIA). Rendering into the imported BO removes
-//! the readback→dumb CPU copy entirely — present is a bare
-//! page-flip.
+//! EINVAL on NVIDIA).
+//!
+//! The copy-based design: the scene renders into the device-local
+//! color attachment at VRAM speed, then ONE transfer copy moves
+//! the damaged region into scanout memory. The earlier design
+//! rendered the scene straight into the imported dumb BO — every
+//! draw pass then read and wrote uncached host memory across PCIe,
+//! which collapsed to multi-hundred-millisecond frames whenever
+//! the memory bus was busy (observed: 1.7 s frames during
+//! package unpacking on a GTX 1060). The copy moves each byte
+//! exactly once, and only for damage.
 
 use super::context::VkContext;
-use super::pipeline::Pipe;
 use anyhow::{Context, Result};
 use ash::vk;
 use std::os::fd::RawFd;
 
-/// A dumb BO imported as a render-target image plus the
-/// framebuffer binding it to the scene render pass.
+/// A dumb BO imported as a copy-target image. Never rendered
+/// into directly — the scanout write is the post-pass transfer
+/// copy from the device-local color attachment.
 pub struct ScanImg {
     pub image: vk::Image,
     pub mem: vk::DeviceMemory,
-    pub view: vk::ImageView,
-    pub fb: vk::Framebuffer,
+    /// Whether the image has been transitioned out of UNDEFINED —
+    /// the first copy's barrier must name UNDEFINED as the old
+    /// layout, every later one TRANSFER_DST_OPTIMAL, or contents
+    /// the parity still needs would be discarded.
+    pub layouted: bool,
 }
 
 impl ScanImg {
     /// Import `fd` (a LINEAR dmabuf for `w`×`h` BGRA at `pitch`
-    /// bytes per row) as a color attachment target. Returns an
+    /// bytes per row) as a transfer-copy target. Returns an
     /// error whenever the driver can't import this layout — the
     /// caller then stays on the CPU-copy present path.
-    pub fn import(
-        ctx: &VkContext,
-        pipe: &Pipe,
-        fd: RawFd,
-        w: u32,
-        h: u32,
-        pitch: u32,
-    ) -> Result<Self> {
+    pub fn import(ctx: &VkContext, fd: RawFd, w: u32, h: u32, pitch: u32) -> Result<Self> {
         if !ctx.has_modifier_ext || !ctx.has_dma_buf_ext {
             anyhow::bail!("vulkan: modifier/dma-buf extension missing");
         }
@@ -72,7 +76,9 @@ impl ScanImg {
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    // Copy destination only — the scene is never
+                    // rendered into scanout memory directly.
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .initial_layout(vk::ImageLayout::UNDEFINED)
                     .push_next(&mut ext_img)
@@ -126,49 +132,140 @@ impl ScanImg {
             }
             return Err(err).context("vkBindImageMemory (scanout import)");
         }
-        let view = unsafe {
-            dev.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(vk::Format::B8G8R8A8_UNORM)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }),
-                None,
-            )
-        }
-        .context("vkCreateImageView (scanout import)")?;
-        let fb = unsafe {
-            dev.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(pipe.render_pass)
-                    .attachments(std::slice::from_ref(&view))
-                    .width(w)
-                    .height(h)
-                    .layers(1),
-                None,
-            )
-        }
-        .context("vkCreateFramebuffer (scanout import)")?;
         Ok(Self {
             image,
             mem,
-            view,
-            fb,
+            layouted: false,
         })
     }
 
     pub fn destroy(&self, dev: &ash::Device) {
         unsafe {
-            dev.destroy_framebuffer(self.fb, None);
-            dev.destroy_image_view(self.view, None);
             dev.destroy_image(self.image, None);
             dev.free_memory(self.mem, None);
         }
+    }
+}
+
+/// Record the scanout copy after the render pass: the finished
+/// frame moves from the device-local color attachment into the
+/// imported scanout image — one transfer operation per damage
+/// rect, batched into a single `vkCmdCopyImage` call.
+///
+/// `clip` limits the copy to damage rects (output-local pixels)
+/// — `None` copies the whole frame. Rects are clamped like the
+/// drain path does; overflowing the region table falls back to
+/// a full copy so no damage is ever skipped. The parity's
+/// accumulated clip guarantees every byte the flip can show is
+/// refreshed even though the copy itself is partial.
+pub fn record_scan_copy(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    color: vk::Image,
+    scan: &mut ScanImg,
+    w: u32,
+    h: u32,
+    clip: Option<&[(i32, i32, i32, i32)]>,
+) {
+    /// Mirrors the drain's slot ceiling — more damage rects than
+    /// this copies the full frame instead (correct, just larger).
+    const MAX_REGIONS: usize = 32;
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let scan_first_write = !scan.layouted;
+    let old_layout = if scan.layouted {
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    } else {
+        vk::ImageLayout::UNDEFINED
+    };
+    unsafe {
+        // One barrier batch covers both images: RP writes on the
+        // color attachment become transfer-readable, the scanout
+        // image lands in its copy layout. The color image stays
+        // in GENERAL throughout — same convention the drain uses.
+        dev.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(color)
+                    .subresource_range(subresource),
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(scan.image)
+                    .subresource_range(subresource),
+            ],
+        );
+        scan.layouted = true;
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let region = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            vk::ImageCopy::default()
+                .src_subresource(layers)
+                .src_offset(vk::Offset3D { x: x0, y: y0, z: 0 })
+                .dst_subresource(layers)
+                .dst_offset(vk::Offset3D { x: x0, y: y0, z: 0 })
+                .extent(vk::Extent3D {
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                    depth: 1,
+                })
+        };
+        let full = || region(0, 0, w as i32, h as i32);
+        let mut regions: Vec<vk::ImageCopy> = Vec::new();
+        // A never-written scanout image must be covered whole:
+        // anything outside a clipped first copy would keep the
+        // undefined contents the UNDEFINED transition permits.
+        match if scan_first_write { None } else { clip } {
+            Some(rects) if rects.len() <= MAX_REGIONS => {
+                for &(rx, ry, rw, rh) in rects {
+                    let x0 = rx.max(0);
+                    let y0 = ry.max(0);
+                    let x1 = rx.saturating_add(rw).clamp(0, w as i32);
+                    let y1 = ry.saturating_add(rh).clamp(0, h as i32);
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    regions.push(region(x0, y0, x1, y1));
+                }
+                if regions.is_empty() {
+                    regions.push(full());
+                }
+            }
+            _ => regions.push(full()),
+        }
+        dev.cmd_copy_image(
+            cmd,
+            color,
+            vk::ImageLayout::GENERAL,
+            scan.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+        // No trailing barrier: the scanout image never leaves
+        // TRANSFER_DST_OPTIMAL again, and the next frame's copy
+        // re-orders itself through the same barrier pair. The
+        // CRTC reads the memory outside Vulkan's visibility
+        // rules — ordering against the flip is the fence's job.
     }
 }
