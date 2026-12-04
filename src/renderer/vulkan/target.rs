@@ -619,19 +619,19 @@ impl Target {
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(256),
+                .descriptor_count(1024),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(256),
+                .descriptor_count(1024),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
-                .descriptor_count(256),
+                .descriptor_count(1024),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(256),
+                .descriptor_count(1024),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                .descriptor_count(64),
+                .descriptor_count(256),
         ];
         let mut ds_pools = [vk::DescriptorPool::null(); 3];
         for p in &mut ds_pools {
@@ -639,7 +639,7 @@ impl Target {
                 dev.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets(256)
+                        .max_sets(1024)
                         .pool_sizes(&sizes),
                     None,
                 )

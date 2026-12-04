@@ -29,8 +29,9 @@ pub fn at(
     h_px: f32,
     px: f64,
     py: f64,
+    out_name: &str,
 ) -> Option<(wl_surface::WlSurface, f64, f64)> {
-    let scene: SpatialScene = build(state, w_px, h_px);
+    let scene: SpatialScene = build(state, w_px, h_px, out_name);
     // Screen → NDC: x right stays, y flips — the projection's
     // convention has ndc +1 at the screen's top edge.
     let nx = (px as f32 / w_px) * 2.0 - 1.0;
@@ -78,8 +79,8 @@ pub enum Nearest {
 /// input delivery and ignores props by design; this one ranks
 /// props and surfaces together so a prop occluding a window
 /// still gets its click.
-pub fn nearest(state: &CompState, w_px: f32, h_px: f32, px: f64, py: f64) -> Option<Nearest> {
-    let scene: SpatialScene = build(state, w_px, h_px);
+pub fn nearest(state: &CompState, w_px: f32, h_px: f32, px: f64, py: f64, out_name: &str) -> Option<Nearest> {
+    let scene: SpatialScene = build(state, w_px, h_px, out_name);
     let nx = (px as f32 / w_px) * 2.0 - 1.0;
     let ny = 1.0 - (py as f32 / h_px) * 2.0;
     let (origin, dir) = ray(&scene.pv_inv, nx, ny, scene.eye);

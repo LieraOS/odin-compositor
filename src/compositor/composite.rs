@@ -45,7 +45,17 @@ impl CompState {
         // scene build is shared with the Vulkan path; the pick
         // slots and the sky ride the same SpatialScene.
         let sp_scene = if self.spatial_at(ox as f64, oy as f64) && !self.session_locked() {
-            Some(super::spatial::scene::build(self, fw as f32, fh as f32))
+            // The output's connector name keys the per-output
+            // scene filter; the origin match is exact because
+            // ox/oy come straight from the same layout entry.
+            let name = self
+                .layout
+                .outputs
+                .values()
+                .find(|o| o.x == ox && o.y == oy)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            Some(super::spatial::scene::build(self, fw as f32, fh as f32, &name))
         } else {
             None
         };

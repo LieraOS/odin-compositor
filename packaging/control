@@ -1,5 +1,5 @@
 Package: odin-compositor
-Version: 0.0.9-18
+Version: 0.0.9-19
 Architecture: amd64
 Section: x11
 Priority: optional

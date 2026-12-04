@@ -70,7 +70,7 @@ impl CompState {
             return false;
         };
         let (w, h) = (o.mode.0 as f32, o.mode.1 as f32);
-        match super::pick::nearest(self, w, h, x - o.x as f64, y - o.y as f64) {
+        match super::pick::nearest(self, w, h, x - o.x as f64, y - o.y as f64, &o.name.clone()) {
             Some(super::pick::Nearest::Prop(id)) => {
                 if let Some(bus) = &self.settings_bus {
                     bus.prop_activated(&id);
@@ -131,7 +131,11 @@ impl CompState {
         let (spy, cpy) = sp.pitch.sin_cos();
         let d = (value * speed) as f32;
         if axis == 0 {
-            // Wheel up (positive) flies forward along the view.
+            // wl_pointer axis sign: wheel UP (the physical
+            // "zoom in" direction) reports NEGATIVE values —
+            // forward flight negates, horizontal strafe keeps
+            // the physical wheel direction as-is.
+            let d = -d;
             let fwd = [sy * cpy, spy, -cy * cpy];
             for a in 0..3 {
                 sp.eye[a] += fwd[a] * d;

@@ -28,7 +28,7 @@ use crate::compositor::shm::DmaRef;
 use anyhow::Result;
 use ash::vk;
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc;
 use std::thread;
 use wayland_server::backend::ObjectId;
@@ -41,7 +41,6 @@ use wayland_server::backend::ObjectId;
 /// not hit a stale import).
 struct ImportReq {
     buf_id: ObjectId,
-    fd_num: RawFd,
     fd: OwnedFd,
     offset: u64,
     stride: u32,
@@ -65,7 +64,6 @@ unsafe impl Send for SendTex {}
 /// specific as the old synchronous one was.
 struct ImportDone {
     buf_id: ObjectId,
-    fd_num: RawFd,
     modifier: u64,
     w: u32,
     h: u32,
@@ -114,7 +112,6 @@ impl ImportWorker {
                 );
                 let done = ImportDone {
                     buf_id: req.buf_id,
-                    fd_num: req.fd_num,
                     modifier: req.modifier,
                     w: req.w,
                     h: req.h,
@@ -153,7 +150,6 @@ impl ImportWorker {
         };
         let req = ImportReq {
             buf_id: buf_id.clone(),
-            fd_num: dma.fd.as_raw_fd(),
             fd,
             offset: dma.offset,
             stride: dma.stride,
@@ -169,6 +165,13 @@ impl ImportWorker {
         }
     }
 
+    /// True while any request is still being worked on — the
+    /// render loop uses this to keep the frame chain alive
+    /// until every in-flight import has landed and been drawn.
+    pub(crate) fn busy(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     /// Adopt every finished import: record its layout
     /// transition into the frame's command buffer (submission
     /// order puts it ahead of any sampling draw), insert it
@@ -181,9 +184,12 @@ impl ImportWorker {
         cmd: vk::CommandBuffer,
         imp: &mut HashMap<ObjectId, ImpTex>,
         imp_bad: &mut HashSet<ObjectId>,
-        imp_retire: &mut Vec<Tex>,
-    ) {
+        imp_retire: &mut Vec<(Tex, u64)>,
+        frame_seq: u64,
+    ) -> usize {
+        let mut adopted = 0usize;
         while let Ok(done) = self.rx_done.try_recv() {
+            adopted += 1;
             self.in_flight.remove(&done.buf_id);
             match done.result {
                 Ok(st) => {
@@ -195,14 +201,8 @@ impl ImportWorker {
                     // When an older import for the id exists it
                     // retires exactly like the synchronous path
                     // did: deferred, never mid-flight.
-                    if let Some(old) = imp.insert(
-                        done.buf_id.clone(),
-                        ImpTex {
-                            tex,
-                            fd: done.fd_num,
-                        },
-                    ) {
-                        imp_retire.push(old.tex);
+                    if let Some(old) = imp.insert(done.buf_id.clone(), ImpTex { tex }) {
+                        imp_retire.push((old.tex, frame_seq));
                     }
                 }
                 Err(e) => {
@@ -221,6 +221,7 @@ impl ImportWorker {
                 }
             }
         }
+        adopted
     }
 
     /// Stop the worker for good: close the request channel so

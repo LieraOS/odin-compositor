@@ -121,6 +121,7 @@ impl Backend for VulkanBackend {
     ) -> Result<&[u8]> {
         use crate::compositor::SurfaceData;
         let dev = &self.ctx.device;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
         let (w, h) = (spec.w, spec.h);
 
         // Pace: this frame records into parity `cur`, so it only
@@ -252,13 +253,37 @@ impl Backend for VulkanBackend {
         // sampling draw in submission order, and newly landed
         // textures become available to the cache lookups below
         // in the very same frame.
-        self.imp_worker.poll(
+        let adopted = self.imp_worker.poll(
             dev,
             cmd,
             &mut self.imp_cache,
             &mut self.imp_bad,
             &mut self.imp_retire,
-        );
+            self.frame_seq,
+        );        // A landed import is new visible content — schedule the
+        // frame that draws it. Without this trigger a static
+        // window dragged onto a fresh output stayed invisible
+        // until unrelated damage happened along: the import
+        // finished in ~10 ms but nothing ever repainted, the
+        // user-measured five-second ghost window. Costs one
+        // repaint per adoption burst, never a loop — imports
+        // complete exactly once per buffer.
+        if adopted > 0 {
+            comp.damage_everything();
+        }
+        // The frame chain must feed itself while imports fly:
+        // adoption only happens inside a render pass, so when
+        // the user drops the window and motion damage stops,
+        // an import completing one microsecond later would
+        // never be adopted — the chicken-and-egg residue of
+        // the ghost window. While anything is in flight the
+        // content is genuinely in flux, so another frame is
+        // the truth, not a waste; the chain ends on its own
+        // the moment the last import lands.
+        if self.imp_worker.busy() {
+            comp.damage_everything();
+        }
+
         let t_upload = std::time::Instant::now();
 
         // Staging bump cursor — this parity's fence retired, so
@@ -288,6 +313,7 @@ impl Backend for VulkanBackend {
                 comp,
                 spec.w as f32,
                 spec.h as f32,
+                &spec.name,
             ))
         } else {
             None
@@ -494,6 +520,7 @@ impl Backend for VulkanBackend {
                 &mut self.imp_surf,
                 &mut self.imp_bad,
                 &mut self.tex_retire,
+                self.frame_seq,
                 item_surf.id(),
             )?;
             // Cooperative yield — keep input + cursor live
@@ -660,6 +687,7 @@ impl Backend for VulkanBackend {
                                 &mut self.imp_surf,
                                 &mut self.imp_bad,
                                 &mut self.tex_retire,
+                                self.frame_seq,
                                 cur.id(),
                             )?;
                             cursor_done = true;
@@ -911,67 +939,74 @@ impl Backend for VulkanBackend {
                 self.presentable = self.cover_seq[self.cur];
             }
         }
-        // Recycle textures whose wl_buffer vanished — only safe
-        // once no submission still executing could sample them:
-        // a texture freed mid-flight is a use-after-free on the
-        // GPU. `cur` is exempt from the gate: the frame it just
-        // submitted can only sample `live` textures — it drew
-        // them. Stale entries were last sampled by older
-        // parities, so those are the ones that must be retired.
-        let busy = self
-            .in_flight
-            .iter()
-            .enumerate()
-            .any(|(i, f)| *f && i != self.cur);
-        if !busy {
-            let stale: Vec<_> = self
-                .tex_cache
-                .keys()
-                .filter(|id| !live.contains(*id))
-                .cloned()
-                .collect();
-            for id in stale {
-                if let Some((_, tex)) = self.tex_cache.remove(&id) {
-                    let bucket = self.tex_pool.entry((tex.w, tex.h)).or_default();
-                    if bucket.len() < 6 {
-                        bucket.push(tex);
-                    } else {
-                        tex.destroy(&self.ctx.device, self.arena.as_mut());
-                    }
-                }
+        // Texture reclamation — age-based, never gated on
+        // pipeline idleness. The old busy gate ("no non-current
+        // parity in flight") is a condition continuous rendering
+        // never satisfies, which pinned streaming dmabufs until
+        // the system memory pressure wedged the desktop. The
+        // replacement discipline: eviction happens EVERY frame,
+        // but evicted and replaced textures land in the tagged
+        // retire lists and are recycled only once PARITIES more
+        // frames have passed — the fence discipline proves any
+        // submission that could still sample them complete by
+        // then, so no in-flight reference can ever dangle.
+        let fs = self.frame_seq;
+        let stale: Vec<_> = self
+            .tex_cache
+            .keys()
+            .filter(|id| !live.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some((_, tex)) = self.tex_cache.remove(&id) {
+                self.tex_retire.push((tex, fs));
             }
-            // Imported textures destroy instead of pooling —
-            // their memory belongs to one specific dmabuf.
-            let stale_imp: Vec<_> = self
-                .imp_cache
-                .keys()
-                .filter(|id| !live.contains(*id))
-                .cloned()
-                .collect();
-            for id in stale_imp {
-                if let Some(it) = self.imp_cache.remove(&id) {
-                    it.tex.destroy(&self.ctx.device, None);
-                }
+        }
+        // Imported textures destroy instead of pooling — their
+        // memory belongs to one specific dmabuf. Same aging:
+        // an import evicted this frame may still be sampled by
+        // the submissions of the frames in flight right now.
+        let stale_imp: Vec<_> = self
+            .imp_cache
+            .keys()
+            .filter(|id| !live.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale_imp {
+            if let Some(it) = self.imp_cache.remove(&id) {
+                self.imp_retire.push((it.tex, fs));
             }
-            // Failed-import marks die with their buffers — a
-            // recycled id must get a fresh import attempt.
-            self.imp_bad.retain(|id| live.contains(id));
-            // Surface fallback entries die with their surfaces.
-            self.imp_surf.retain(|id, _| live.contains(id));
-            // Deferred retire — textures replaced this frame could
-            // still be referenced by an in-flight submission's
-            // descriptor set until the older parities retired.
-            for tex in self.tex_retire.drain(..) {
-                let bucket = self.tex_pool.entry((tex.w, tex.h)).or_default();
-                if bucket.len() < 6 {
-                    bucket.push(tex);
-                } else {
-                    tex.destroy(&self.ctx.device, self.arena.as_mut());
-                }
+        }
+        // Failed-import marks die with their buffers — a
+        // recycled id must get a fresh import attempt.
+        self.imp_bad.retain(|id| live.contains(id));
+        // Surface fallback entries die with their surfaces.
+        self.imp_surf.retain(|id, _| live.contains(id));
+        // The aging drain — entries are pushed in frame order,
+        // so anything aged out sits at the front. PARITIES of
+        // slack is one frame more than the fence discipline
+        // requires: the last submission that could reference
+        // the texture provably retired before then.
+        while self
+            .tex_retire
+            .first()
+            .is_some_and(|(_, seq)| fs.wrapping_sub(*seq) > crate::renderer::vulkan::PARITIES as u64)
+        {
+            let (tex, _) = self.tex_retire.remove(0);
+            let bucket = self.tex_pool.entry((tex.w, tex.h)).or_default();
+            if bucket.len() < 6 {
+                bucket.push(tex);
+            } else {
+                tex.destroy(&self.ctx.device, self.arena.as_mut());
             }
-            for tex in self.imp_retire.drain(..) {
-                tex.destroy(&self.ctx.device, None);
-            }
+        }
+        while self
+            .imp_retire
+            .first()
+            .is_some_and(|(_, seq)| fs.wrapping_sub(*seq) > crate::renderer::vulkan::PARITIES as u64)
+        {
+            let (tex, _) = self.imp_retire.remove(0);
+            tex.destroy(&self.ctx.device, None);
         }
         // The presented parity is the newest one this frame's
         // retirement scan proved complete — never `cur`, whose

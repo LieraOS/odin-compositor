@@ -11,7 +11,7 @@ use super::{upload, upload_dma, ImpTex, OutputSpec};
 use crate::compositor::shm::DmaRef;
 use anyhow::Result;
 use ash::vk;
-use std::os::fd::AsRawFd;
+
 
 /// A queued draw — descriptor set + clip rect + uv rect. The
 /// texture lives in the backend's cache keyed by wl_buffer id,
@@ -150,7 +150,10 @@ pub(super) fn queue_draw(
     // Replaced textures land here — destroyed/re-pooled only at
     // the retirement sweep so an in-flight submission's descriptor
     // set never points at freed memory.
-    tex_retire: &mut Vec<Tex>,
+    tex_retire: &mut Vec<(Tex, u64)>,
+    // Frame sequence of the current render pass — tags retired
+    // textures so their destruction waits out the pipeline.
+    frame_seq: u64,
     // The drawing surface's id — the shm texture cache keys on
     // it, NOT the wl_buffer id: the texture mirrors the last
     // shown frame, so commit damage (a frame diff by spec) can
@@ -166,11 +169,21 @@ pub(super) fn queue_draw(
         // imported once per (id, fd), every later commit just
         // re-samples. No upload ever runs for these buffers.
         if let Some(d) = dma {
+            // Identity is the wl_buffer id alone: one buffer
+            // object wraps exactly one dmabuf for its whole
+            // lifetime, and a zero-copy import never needs
+            // redoing — the texture IS the client's memory and
+            // rewrites are visible without any re-import. An
+            // fd-number comparison here was meaningless (every
+            // frame dup's a fresh descriptor whose number never
+            // matches the one stored at import time) and
+            // poisonous: it re-requested every import every
+            // frame, flooded the worker, and starved second
+            // outputs into an import-reap-import loop where no
+            // frame ever landed.
             let need_new = imp
                 .get(&buf_id)
-                .map(|it| {
-                    it.fd != d.fd.as_raw_fd() || it.tex.w != sw as u32 || it.tex.h != sh as u32
-                })
+                .map(|it| it.tex.w != sw as u32 || it.tex.h != sh as u32)
                 .unwrap_or(true);
             if need_new && !imp_bad.contains(&buf_id) {
                 // Import creation runs on the worker thread —
@@ -263,7 +276,7 @@ pub(super) fn queue_draw(
                 // the retirement sweep instead of recycling live
                 // GPU memory.
                 if let Some((_, old)) = tex_cache.insert(surf_key.clone(), (gen, fresh)) {
-                    tex_retire.push(old);
+                    tex_retire.push((old, frame_seq));
                 }
             }
         }

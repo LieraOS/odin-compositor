@@ -99,7 +99,7 @@ fn billboard(x: f32, base_y: f32, z: f32, face: f32, w: f32, h: f32) -> Mat4 {
 /// Build the scene for one spatial output. `w_px`,`h_px` is the
 /// output's pixel size for the aspect ratio; the camera +
 /// street params come from `state.spatial`.
-pub fn build(state: &CompState, w_px: f32, h_px: f32) -> SpatialScene {
+pub fn build(state: &CompState, w_px: f32, h_px: f32, out_name: &str) -> SpatialScene {
     let sp = &state.spatial;
     let proj = perspective(sp.fov, (w_px / h_px.max(1.0)).max(0.01), 1.0, 60000.0);
     let view = view(sp.eye, sp.yaw, sp.pitch);
@@ -167,6 +167,15 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32) -> SpatialScene {
             continue;
         };
         if sd.minimized.load(std::sync::atomic::Ordering::SeqCst) || !state.ws_visible(surf) {
+            continue;
+        }
+        // Per-output city: a window belongs to the scene of the
+        // output it is homed on — never into every spatial
+        // output at once. Same membership rule the 2D path uses:
+        // workspace match plus geometry intersection. Without
+        // this filter a browser on the floating monitor floated
+        // between this monitor's towers.
+        if !state.surf_shown_on(surf, out_name) {
             continue;
         }
         let (bw, bh) = state.surf_size(sd);

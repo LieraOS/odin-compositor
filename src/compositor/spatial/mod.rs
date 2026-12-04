@@ -17,6 +17,7 @@ pub mod drive;
 pub mod gesture;
 pub mod math;
 pub mod pick;
+pub mod city;
 pub mod props;
 pub mod raster;
 pub mod scene;
@@ -68,6 +69,12 @@ pub struct SpatialState {
     /// The compositor renders geometry only; what a prop means
     /// is entirely the provider's business.
     pub props: BTreeMap<String, props::Prop>,
+    /// City watcher cadence clock — last /proc/mounts scan.
+    pub city_scan_at: std::time::Instant,
+    /// Stable skyline slots: location id → avenue slot. Never
+    /// reshuffled once assigned, so plug events grow the city
+    /// instead of rearranging it.
+    pub city_slots: std::collections::HashMap<String, usize>,
 }
 
 /// A running two-finger camera gesture — slot ids plus each
@@ -126,9 +133,17 @@ impl Default for SpatialState {
             gesture: None,
             orbit: false,
             orbit_speed: 0.004,
-            scroll_speed: 100.0,
+            // Calibrated against live user testing — 100 read as
+            // crawling, 200-300 as natural city flight.
+            scroll_speed: 250.0,
             pinch_speed: 6.0,
             props: BTreeMap::new(),
+            // Backdated — the first tick scans immediately,
+            // so the city is there when the user first looks.
+            city_scan_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3))
+                .unwrap_or_else(std::time::Instant::now),
+            city_slots: std::collections::HashMap::new(),
         }
     }
 }
@@ -244,6 +259,7 @@ impl crate::compositor::CompState {
             o.mode.1 as f32,
             x - o.x as f64,
             y - o.y as f64,
+            &o.name,
         )
     }
 
@@ -271,5 +287,9 @@ impl crate::compositor::CompState {
         if drive::drive(self, dt) {
             self.damage_everything();
         }
+        // The city watcher keeps the skyline honest — towers
+        // for real storage locations, appearing on plug-in,
+        // vanishing on unplug.
+        city::refresh(self);
     }
 }

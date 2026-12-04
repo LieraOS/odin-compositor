@@ -47,7 +47,6 @@ pub(crate) const PARITIES: usize = 3;
 /// happens to share dims from the buffer actually still alive.
 pub(crate) struct ImpTex {
     pub tex: Tex,
-    pub fd: std::os::fd::RawFd,
 }
 
 pub struct VulkanBackend {
@@ -127,11 +126,21 @@ pub struct VulkanBackend {
     /// once every non-current parity has retired. Freeing one
     /// mid-flight is a use-after-free on the GPU — NVIDIA
     /// answers that with VK_ERROR_DEVICE_LOST.
-    pub(crate) tex_retire: Vec<Tex>,
+    /// Tagged with the frame sequence at retirement — entries
+    /// are safe to recycle once PARITIES more frames passed,
+    /// because the fence discipline proves every submission
+    /// that could still sample them complete. Age-based, never
+    /// gated on pipeline idleness.
+    pub(crate) tex_retire: Vec<(Tex, u64)>,
     /// Same retirement for imported dmabuf textures — never
     /// pooled (the memory is one specific dmabuf), so they are
     /// destroyed outright at the next retirement sweep.
-    pub(crate) imp_retire: Vec<Tex>,
+    /// Same age-tagged retirement for imported dmabuf textures.
+    pub(crate) imp_retire: Vec<(Tex, u64)>,
+    /// Monotonic frame counter — the aging clock the retirement
+    /// sweep measures against. Per backend, incremented once
+    /// per render pass.
+    pub(crate) frame_seq: u64,
     /// Themed cursor texture + its hotspot — persistent host
     /// image the frame path rewrites when a cursor-shape is set.
     pub(crate) cursor_tex: Option<(Tex, i32, i32)>,
@@ -237,6 +246,7 @@ impl VulkanBackend {
             imp_bad: std::collections::HashSet::new(),
             tex_retire: Vec::new(),
             imp_retire: Vec::new(),
+            frame_seq: 0,
             cursor_tex: None,
             last_out: None,
             scan: None,
@@ -277,10 +287,10 @@ impl Drop for VulkanBackend {
         }
         // Deferred retire lists — device_wait_idle above already
         // proved the queue empty, so these die like every cache.
-        for tex in self.tex_retire.drain(..) {
+        for (tex, _) in self.tex_retire.drain(..) {
             tex.destroy(&self.ctx.device, self.arena.as_mut());
         }
-        for tex in self.imp_retire.drain(..) {
+        for (tex, _) in self.imp_retire.drain(..) {
             tex.destroy(&self.ctx.device, None);
         }
         for tex in self.fill_texs.values() {
