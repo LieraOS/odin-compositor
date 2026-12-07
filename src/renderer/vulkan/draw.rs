@@ -161,6 +161,12 @@ pub(super) fn queue_draw(
     // A/B buffer alternation then costs a rect patch instead
     // of a full re-upload every frame.
     surf_key: wayland_server::backend::ObjectId,
+    // Starvation report: when the current frame's import is
+    // genuinely in flight and nothing could be drawn, the
+    // surface's global rect lands here so the frame chain
+    // keeps itself alive for exactly this region — never
+    // a fullscreen flood for one waiting window.
+    starved: &mut Vec<(i32, i32, i32, i32)>,
 ) -> Result<()> {
     {
         live.insert(surf_key.clone());
@@ -224,7 +230,17 @@ pub(super) fn queue_draw(
             // Import refused → drop into the mmap'd path below.
         }
         // No CPU view and no imported texture — nothing to draw.
+        // When the missing pixels are genuinely on their way
+        // (import in flight, not failed, not absent), report
+        // the starvation: the render loop re-damages exactly
+        // this rect so adoption gets its frame even after the
+        // user's input goes quiet.
         if src.is_null() {
+            if dma.is_some() && imp_worker.in_flight(&buf_id) {
+                if let Geo::Ndc { px, py, dw, dh } = geo {
+                    starved.push((*px, *py, *dw, *dh));
+                }
+            }
             return Ok(());
         }
         let stale = tex_cache

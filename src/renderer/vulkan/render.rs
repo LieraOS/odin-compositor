@@ -268,21 +268,7 @@ impl Backend for VulkanBackend {
         // user-measured five-second ghost window. Costs one
         // repaint per adoption burst, never a loop — imports
         // complete exactly once per buffer.
-        if adopted > 0 {
-            comp.damage_everything();
-        }
-        // The frame chain must feed itself while imports fly:
-        // adoption only happens inside a render pass, so when
-        // the user drops the window and motion damage stops,
-        // an import completing one microsecond later would
-        // never be adopted — the chicken-and-egg residue of
-        // the ghost window. While anything is in flight the
-        // content is genuinely in flux, so another frame is
-        // the truth, not a waste; the chain ends on its own
-        // the moment the last import lands.
-        if self.imp_worker.busy() {
-            comp.damage_everything();
-        }
+        let _ = adopted; // starvation-scoped chaining replaced the flood
 
         let t_upload = std::time::Instant::now();
 
@@ -308,7 +294,16 @@ impl Backend for VulkanBackend {
         // and their popups as billboards on a floor grid. Every
         // spatial item carries painter-order `ord` so the draw
         // pass can submit it depth-sorted before the 2D HUD.
-        let sp_scene = if spec.spatial && !comp.session_locked() {
+        // The zoom: this output renders one surface fullscreen
+        // instead of the city — the surface the user
+        // stepped into fullscreen. The city keeps living behind it;
+        // nothing pauses, it simply is not the visible layer.
+        let zoom = if spec.spatial && comp.spatial.zoom_output == spec.name {
+            comp.spatial.zoomed.clone()
+        } else {
+            None
+        };
+        let sp_scene = if spec.spatial && !comp.session_locked() && zoom.is_none() {
             Some(crate::compositor::spatial::scene::build(
                 comp,
                 spec.w as f32,
@@ -321,6 +316,11 @@ impl Backend for VulkanBackend {
         // Surfaces in stacking order — the shared scene() list:
         // layers below/above windows, popups, session-lock gating
         // and minimize/workspace visibility are already applied.
+        // Starvation rects — surfaces whose current import is
+        // still flying and that therefore drew nothing. After
+        // the pass they re-damage exactly their own region, so
+        // the frame chain stays alive for waiting windows only.
+        let mut starved: Vec<(i32, i32, i32, i32)> = Vec::new();
         for item in comp.scene() {
             // Compositor-owned fill slots — SSD frame quads get
             // a cached 1×1 texture per color and draw like any
@@ -330,7 +330,7 @@ impl Backend for VulkanBackend {
                 crate::compositor::render::SceneItem::Fill { x, y, w, h, rgba } => {
                     // SSD chrome quads have no spatial meaning —
                     // window frames don't exist on the street.
-                    if sp_scene.is_some() {
+                    if sp_scene.is_some() || zoom.is_some() {
                         continue;
                     }
                     queue_fill(
@@ -349,6 +349,33 @@ impl Backend for VulkanBackend {
                     continue;
                 }
             };
+            // Zoom gate: everything but the zoomed surface
+            // stays invisible on this output — fullscreen
+            // means fullscreen. Exception: the zoomed window's
+            // own popups — a browser without menus is not a
+            // browser. They ride along, mapped through the
+            // same fullscreen transform (relative offset to
+            // the parent, scaled); their size stays natural.
+            let zoomed_here = zoom
+                .as_ref()
+                .is_some_and(|z| z.id() == item_surf.id());
+            let zoom_popup = if zoomed_here {
+                None
+            } else {
+                zoom.as_ref().and_then(|z| {
+                    comp.popups.iter().find_map(|p| {
+                        if p.surf.id() == item_surf.id() && p.parent.id() == z.id() {
+                            Some(p.rel)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if zoom.is_some() && !zoomed_here && zoom_popup.is_none() {
+                continue;
+            }
+            let (mut item_x, mut item_y) = (item_x, item_y);
             let Some(sd) = item_surf.data::<SurfaceData>() else {
                 continue;
             };
@@ -444,7 +471,44 @@ impl Backend for VulkanBackend {
             // becomes the uv window, the dst size the quad extent.
             let vp = *sd.vp.lock().unwrap();
             let (sx, sy, sw, sh) = vp.src.unwrap_or((0.0, 0.0, bw as f64, bh as f64));
-            let (dw, dh) = vp.dst.unwrap_or((sw.ceil() as i32, sh.ceil() as i32));
+            let (mut dw, mut dh) = vp.dst.unwrap_or((sw.ceil() as i32, sh.ceil() as i32));
+            // Zoomed: the quad fills the output — position and
+            // extent are the screen, the texture stretches.
+            if zoomed_here {
+                item_x = spec.ox;
+                item_y = spec.oy;
+                dw = spec.w as i32;
+                dh = spec.h as i32;
+            }
+            // Popup of the zoomed parent: its stored scene
+            // position is meaningless here — place it at the
+            // scaled relative offset inside the fullscreen
+            // surface plane.
+            if let Some(rel) = zoom_popup {
+                // The parent surface's logical size — the scale
+                // the fullscreen transform applies to offsets.
+                let pscale = zoom
+                    .as_ref()
+                    .and_then(|z| z.data::<SurfaceData>())
+                    .map(|zsd| {
+                        let zvp = *zsd.vp.lock().unwrap();
+                        let (zbw, zbh) = {
+                            let sb = zsd.shown_buf.lock().unwrap();
+                            sb.as_ref()
+                                .and_then(|b| b.data::<crate::compositor::BufInfo>())
+                                .map(|bi| (bi.w, bi.h))
+                                .unwrap_or((1, 1))
+                        };
+                        let (zw, zh) = zvp.dst.unwrap_or((zbw, zbh));
+                        (
+                            spec.w as f64 / zw.max(1) as f64,
+                            spec.h as f64 / zh.max(1) as f64,
+                        )
+                    })
+                    .unwrap_or((1.0, 1.0));
+                item_x = spec.ox + (rel.0 as f64 * pscale.0) as i32;
+                item_y = spec.oy + (rel.1 as f64 * pscale.1) as i32;
+            }
             let uv = [
                 (sx / bw as f64) as f32,
                 (sy / bh as f64) as f32,
@@ -522,6 +586,7 @@ impl Backend for VulkanBackend {
                 &mut self.tex_retire,
                 self.frame_seq,
                 item_surf.id(),
+                            &mut starved,
             )?;
             // Cooperative yield — keep input + cursor live
             // during heavy upload bursts.
@@ -689,7 +754,8 @@ impl Backend for VulkanBackend {
                                 &mut self.tex_retire,
                                 self.frame_seq,
                                 cur.id(),
-                            )?;
+                                            &mut starved,
+            )?;
                             cursor_done = true;
                         }
                     }
@@ -737,6 +803,15 @@ impl Backend for VulkanBackend {
 
         // --- Draw phase ---
         let t_draw = std::time::Instant::now();
+        // Starvation drain — scoped frame-chain: every rect
+        // whose content is genuinely inbound re-damages only
+        // itself. The ghost-window fix without the flood:
+        // moving a forgotten Devin window no longer repaints
+        // both monitors wholesale for every in-flight import.
+        if !starved.is_empty() {
+            comp.damage.extend(starved.drain(..));
+            comp.dirty = true;
+        }
         // The sky IS the clear colour in spatial mode — the
         // wallpaper layer is skipped above and the horizon is
         // whatever fills behind the grid.

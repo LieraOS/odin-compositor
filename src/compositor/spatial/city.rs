@@ -46,7 +46,7 @@ const ROW_SPACING: f32 = 2500.0;
 const FIXED_TINT: [f32; 4] = [0.02, 0.09, 0.20, 0.19];
 const FIXED_EDGE: [f32; 4] = [0.25, 0.75, 1.0, 0.9];
 /// Removable media read as green-shifted — you can tell the
-/// stick from the disk across the city, Gibson-panel style.
+/// stick from the disk across the city at a glance.
 const REMOVABLE_TINT: [f32; 4] = [0.02, 0.16, 0.10, 0.19];
 const REMOVABLE_EDGE: [f32; 4] = [0.25, 1.0, 0.65, 0.9];
 
@@ -106,7 +106,7 @@ fn scan_locations() -> Vec<Location> {
 }
 
 /// Where tower `slot` stands — pairs alternating street sides
-/// marching into depth, the Gibson avenue. Slot assignment is
+/// marching into depth. Slot assignment is
 /// persistent per location id (kept in the spatial state), so
 /// plugging a stick never reshuffles the existing skyline.
 fn slot_pos(slot: usize) -> Vec3 {

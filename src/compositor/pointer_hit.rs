@@ -37,6 +37,33 @@ impl CompState {
         if self.session_locked() {
             return self.hit_lock(x, y);
         }
+        // Zoomed fullscreen — the surface IS the output. Hit
+        // math is a straight scale into the stretched quad;
+        // the city behind the door gets nothing.
+        if let Some(z) = &self.spatial.zoomed {
+            if z.is_alive() {
+                let zout = self
+                    .layout
+                    .outputs
+                    .values()
+                    .find(|o| o.enabled && o.name == self.spatial.zoom_output);
+                if let Some(o) = zout {
+                    let (px, py) = (x as i32, y as i32);
+                    if px >= o.x
+                        && px < o.x + o.mode.0 as i32
+                        && py >= o.y
+                        && py < o.y + o.mode.1 as i32
+                    {
+                        if let Some(sd) = z.data::<SurfaceData>() {
+                            let (sw, sh) = self.surf_size(sd);
+                            let lx = (x - o.x as f64) * sw as f64 / o.mode.0 as f64;
+                            let ly = (y - o.y as f64) * sh as f64 / o.mode.1 as f64;
+                            return Some((z.clone(), lx, ly));
+                        }
+                    }
+                }
+            }
+        }
         // Spatial output under the pointer — the window tier
         // (toplevels + their popups) is picked by unprojecting
         // the pointer through the camera instead of walking

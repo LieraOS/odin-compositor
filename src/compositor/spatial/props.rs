@@ -5,8 +5,8 @@
 //! pure geometry plus appearance: the compositor never asks
 //! what it MEANS — a directory tower, a data slab, a dock —
 //! that is the provider's world. Props draw as translucent
-//! boxes with crossed wireframe edge ribbons (the Gibson
-//! look), pick by id, and report activation over D-Bus.
+//! boxes with crossed wireframe edge ribbons,
+//! pick by id, and report activation over D-Bus.
 //!
 //! Wire format: `SetSceneProp(id, {x,y,z,w,h,d,color,edge})`
 //! pushes or replaces; `RemoveSceneProp(id)` clears. Anchor is
@@ -104,7 +104,7 @@ pub fn parse(fields: &HashMap<String, String>) -> Result<Prop, String> {
 /// `o + u·ax + v·ay`. The z column carries cross(ax,ay) — a
 /// zero column would make the matrix singular and break both
 /// the pick's inverse and the painter sort's depth probe.
-fn quad_from(o: Vec3, ax: Vec3, ay: Vec3) -> Mat4 {
+pub(crate) fn quad_from(o: Vec3, ax: Vec3, ay: Vec3) -> Mat4 {
     let zv = [
         ax[1] * ay[2] - ax[2] * ay[1],
         ax[2] * ay[0] - ax[0] * ay[2],
@@ -119,7 +119,7 @@ fn quad_from(o: Vec3, ax: Vec3, ay: Vec3) -> Mat4 {
 /// One edge segment as two crossed thin quads — a single
 /// ribbon vanishes seen edge-on; the crossed pair reads as a
 /// glowing line from every yaw.
-fn wire(a: Vec3, b: Vec3, lw: f32) -> [Mat4; 2] {
+pub(crate) fn wire(a: Vec3, b: Vec3, lw: f32) -> [Mat4; 2] {
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let (h, u) = (lw * 0.5, lw);
     if d[0].abs() > 0.5 {

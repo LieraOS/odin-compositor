@@ -315,9 +315,9 @@ impl CompState {
             return;
         };
         data.mapped.store(true, std::sync::atomic::Ordering::SeqCst);
-        // New toplevels open centered on the primary output,
-        // cascaded so siblings don't stack pixel-exact on top of
-        // each other.
+        // New toplevels open centered on the output the user is
+        // working on, cascaded so siblings don't stack pixel-exact
+        // on top of each other.
         {
             let mut pos = data.pos.lock().unwrap();
             if *pos == (0, 0) {
@@ -334,7 +334,31 @@ impl CompState {
                     // Cascade inside the usable rect — a top-edge
                     // panel's exclusive zone keeps new windows out
                     // from under it.
-                    let (rx, ry, rw, rh) = self.usable_rect();
+                    // New windows open where the user IS — the
+                    // output under the pointer, falling back to
+                    // primary only when the pointer sits in the
+                    // void. Working inside the city must spawn
+                    // windows into the city, not onto whichever
+                    // monitor happens to carry the primary flag.
+                    let (rx, ry, rw, rh) = {
+                        let (pxx, pyy) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
+                        let under = self
+                            .layout
+                            .outputs
+                            .values()
+                            .find(|o| {
+                                o.enabled
+                                    && pxx >= o.x
+                                    && pxx < o.x + o.mode.0 as i32
+                                    && pyy >= o.y
+                                    && pyy < o.y + o.mode.1 as i32
+                            })
+                            .map(|o| o.name.clone());
+                        match under {
+                            Some(n) => self.usable_rect_of(&n),
+                            None => self.usable_rect(),
+                        }
+                    };
                     let (bw, bh) = data
                         .shown_buf
                         .lock()

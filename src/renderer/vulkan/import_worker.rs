@@ -165,11 +165,11 @@ impl ImportWorker {
         }
     }
 
-    /// True while any request is still being worked on — the
-    /// render loop uses this to keep the frame chain alive
-    /// until every in-flight import has landed and been drawn.
-    pub(crate) fn busy(&self) -> bool {
-        !self.in_flight.is_empty()
+    /// One buffer's flight state — starvation damage must only
+    /// chain for genuinely upcoming content, never for a buffer
+    /// whose import already failed or never started.
+    pub(crate) fn in_flight(&self, buf_id: &ObjectId) -> bool {
+        self.in_flight.contains(buf_id)
     }
 
     /// Adopt every finished import: record its layout

@@ -202,6 +202,82 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32, out_name: &str) -> Spatial
             mvp: mul(&pv, &model),
             tint: [alpha, alpha, alpha, alpha],
         });
+        // The tower body — built from the face's own transform,
+        // never from assumptions: the billboard's true world
+        // corners come out of its model matrix, the body slides
+        // off along the face normal pointing away from the
+        // street centre. Flush by construction.
+        {
+            let pt = |lx: f32, ly: f32| {
+                let w4 = mul_v4(&model, [lx, ly, 0.0, 1.0]);
+                [w4[0], w4[1], w4[2]]
+            };
+            let c00 = pt(0.0, 0.0);
+            let c10 = pt(1.0, 0.0);
+            let c01 = pt(0.0, 1.0);
+            let c11 = pt(1.0, 1.0);
+            let e_lat = [c10[0] - c00[0], c10[1] - c00[1], c10[2] - c00[2]];
+            let e_ver = [c01[0] - c00[0], c01[1] - c00[1], c01[2] - c00[2]];
+            let w = (e_lat[0] * e_lat[0] + e_lat[1] * e_lat[1] + e_lat[2] * e_lat[2]).sqrt();
+            let h = (e_ver[0] * e_ver[0] + e_ver[1] * e_ver[1] + e_ver[2] * e_ver[2]).sqrt();
+            // Face normal from the cross product — direction
+            // ambiguous, resolved by the street: the body must
+            // grow away from the centre line x=0.
+            let n = [
+                e_lat[1] * e_ver[2] - e_lat[2] * e_ver[1],
+                e_lat[2] * e_ver[0] - e_lat[0] * e_ver[2],
+                e_lat[0] * e_ver[1] - e_lat[1] * e_ver[0],
+            ];
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+            let mut off = [
+                n[0] / nl * (w * 0.18).clamp(120.0, 480.0),
+                n[1] / nl * (w * 0.18).clamp(120.0, 480.0),
+                n[2] / nl * (w * 0.18).clamp(120.0, 480.0),
+            ];
+            // Away from the street centre: the offset's x must
+            // carry the window's own side sign.
+            if off[0] * side < 0.0 {
+                off = [-off[0], -off[1], -off[2]];
+            }
+            let b00 = [c00[0] + off[0], c00[1] + off[1], c00[2] + off[2]];
+            let b10 = [c10[0] + off[0], c10[1] + off[1], c10[2] + off[2]];
+            let b01 = [c01[0] + off[0], c01[1] + off[1], c01[2] + off[2]];
+            let b11 = [c11[0] + off[0], c11[1] + off[1], c11[2] + off[2]];
+            let tint_body = [0.015, 0.07, 0.16, 0.22];
+            let tint_edge = [0.20, 0.65, 0.95, 0.85];
+            let qf = super::props::quad_from;
+            let neg = |v: [f32; 3]| [-v[0], -v[1], -v[2]];
+            // Back face plus the four connecting skins — the
+            // front is the live texture itself.
+            let shells = [
+                qf(b00, e_lat, e_ver),
+                qf(c00, off, e_ver),
+                qf(c10, off, e_ver),
+                qf(c01, e_lat, off),
+                qf(c00, e_lat, off),
+            ];
+            let _ = neg;
+            for m in shells {
+                items.push(SpatialItem {
+                    surf: None,
+                    mvp: mul(&pv, &m),
+                    tint: tint_body,
+                });
+            }
+            // The uprights — what the eye reads as a tower
+            // from across the city.
+            let lw = (w.min(h) * 0.012).clamp(3.0, 12.0);
+            for corner in [c00, c10, b00, b10] {
+                let top = [corner[0] + e_ver[0], corner[1] + e_ver[1], corner[2] + e_ver[2]];
+                for m in super::props::wire(corner, top, lw) {
+                    items.push(SpatialItem {
+                        surf: None,
+                        mvp: mul(&pv, &m),
+                        tint: tint_edge,
+                    });
+                }
+            }
+        }
         slots.push(Slot {
             surf: surf.clone(),
             model,

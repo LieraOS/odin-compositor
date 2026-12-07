@@ -76,6 +76,29 @@ impl CompState {
                     bus.prop_activated(&id);
                 }
                 tracing::info!(prop = %id, "scene prop activated");
+                // City towers open their location — the first
+                // step of the vision: you see a storage tower's
+                // contents when you go to it. The id encodes
+                // the real place: home maps to the user's home,
+                // everything else is the mount target itself.
+                // No mock content, ever — the file manager at
+                // the real directory is the honest first answer.
+                if let Some(rest) = id.strip_prefix("city/") {
+                    let path = if rest == "home" {
+                        std::env::var("HOME").unwrap_or_else(|_| "/".into())
+                    } else {
+                        // /proc/mounts escapes spaces as \040 —
+                        // decode so the path is real again.
+                        rest.replace("\\040", " ")
+                    };
+                    // Shell-quote by construction: single quotes
+                    // around the path, embedded ones escaped.
+                    let q = path.replace('\'', "'\\''");
+                    crate::spawn::spawn_cmd(
+                        &format!("valkyrie '{q}'"),
+                        self.x_display,
+                    );
+                }
                 true
             }
             _ => false,

@@ -3,8 +3,8 @@
 
 //! The spatial layout mode — the third `LayoutPolicy`. Real
 //! clients stand as billboards along a street the camera flies
-//! through (the "Gibson" navigation: data you can enter, not a
-//! gimmick cube). Chrome — top/overlay layers, X11 menus, IME
+//! through — navigation as a place: data you can enter,
+//! not a gimmick cube. Chrome — top/overlay layers, X11 menus, IME
 //! popups, the cursor — stays on the 2D HUD plane so the
 //! desktop keeps working while the scene flies.
 //!
@@ -23,6 +23,7 @@ pub mod raster;
 pub mod scene;
 
 use std::collections::BTreeMap;
+use wayland_server::Resource;
 
 /// Live spatial state — one per CompState (all spatial outputs
 /// share the same space; per-output cameras would fragment the
@@ -71,6 +72,15 @@ pub struct SpatialState {
     pub props: BTreeMap<String, props::Prop>,
     /// City watcher cadence clock — last /proc/mounts scan.
     pub city_scan_at: std::time::Instant,
+    /// The zoomed surface — fullscreen on its spatial output
+    /// while the city keeps living behind it. `None` is the
+    /// city view. Zoom is a camera/layout state only: every
+    /// surface is a live GPU texture either way, nothing ever
+    /// pauses.
+    pub zoomed: Option<wayland_server::protocol::wl_surface::WlSurface>,
+    /// The spatial output the zoomed surface was entered on —
+    /// only that output renders fullscreen.
+    pub zoom_output: String,
     /// Stable skyline slots: location id → avenue slot. Never
     /// reshuffled once assigned, so plug events grow the city
     /// instead of rearranging it.
@@ -143,6 +153,8 @@ impl Default for SpatialState {
             city_scan_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(3))
                 .unwrap_or_else(std::time::Instant::now),
+            zoomed: None,
+            zoom_output: String::new(),
             city_slots: std::collections::HashMap::new(),
         }
     }
@@ -282,14 +294,66 @@ impl crate::compositor::CompState {
             self.spatial.orbit = false;
             self.spatial.gesture = None;
         }
+        // The zoom dies with its output's spatial mode — a
+        // layout switch must never leave a phantom fullscreen
+        // gate swallowing the floating desktop's input.
+        if self.spatial.zoomed.is_some() {
+            let still = self.layout.outputs.values().any(|o| {
+                o.enabled
+                    && o.name == self.spatial.zoom_output
+                    && o.policy == crate::wm::LayoutPolicy::Spatial
+            });
+            if !still {
+                self.spatial.zoomed = None;
+                self.spatial.zoom_output.clear();
+                self.damage_everything();
+            }
+        }
         let dt = self.spatial.last_drive.elapsed().as_secs_f32().min(0.1);
         self.spatial.last_drive = std::time::Instant::now();
         if drive::drive(self, dt) {
             self.damage_everything();
         }
+        // Zoom dies with its surface — a client quitting must
+        // never leave the output black. Same safety rule as
+        // the unplugged stick: gone means gone.
+        if let Some(z) = &self.spatial.zoomed {
+            let gone = !z.is_alive()
+                || z
+                    .data::<super::SurfaceData>()
+                    .map(|sd| sd.minimized.load(std::sync::atomic::Ordering::SeqCst))
+                    .unwrap_or(true);
+            if gone {
+                self.spatial.zoomed = None;
+                self.spatial.zoom_output.clear();
+                self.damage_everything();
+            }
+        }
         // The city watcher keeps the skyline honest — towers
         // for real storage locations, appearing on plug-in,
         // vanishing on unplug.
         city::refresh(self);
+    }
+
+    /// Ctrl+Esc — the spatial door. Zoomed: step back out into
+    /// the city. In the city: enter the billboard under the
+    /// pointer and hand it the keyboard — the user meant it.
+    pub(crate) fn spatial_zoom_toggle(&mut self) {
+        if self.spatial.zoomed.take().is_some() {
+            self.spatial.zoom_output.clear();
+            self.damage_everything();
+            return;
+        }
+        let (x, y) = self.ptr_pos;
+        let Some((surf, _, _)) = self.spatial_pick(x, y) else {
+            return;
+        };
+        let Some(o) = self.spatial_output_at(x, y) else {
+            return;
+        };
+        self.spatial.zoom_output = o.name.clone();
+        self.spatial.zoomed = Some(surf.clone());
+        self.set_kbd_focus(Some(surf));
+        self.damage_everything();
     }
 }

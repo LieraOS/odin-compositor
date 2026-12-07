@@ -172,6 +172,7 @@ pub fn load() -> Config {
                             C-A-c = spawn weston-clickdot\n\
                             A-Tab = cycle-focus\n\
                             C-A-Space = toggle-layout\
+                            C-Escape = zoom-spatial\
                             C-A-d = dump-frame\n\
                             C-A-q = quit\n\
                             C-A-Backspace = quit\n"
