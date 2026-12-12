@@ -157,6 +157,7 @@ pub fn run() -> Result<()> {
     // frames keep flowing), paint+commit every ~16 ms.
     let mut tick: u64 = 0;
     loop {
+        let iter_start = std::time::Instant::now();
         // Pump pending events first — dispatch_pending never blocks.
         loop {
             match queue.prepare_read() {
@@ -382,6 +383,13 @@ pub fn run() -> Result<()> {
                     crate::compositor::gamma::apply_gamma(px, w, &ramp, dmg.as_deref());
                 }
                 let comp = state.comp.as_mut().unwrap();
+                // CPU compositing reads client buffers inside
+                // composite() — synchronously — so submission
+                // and completion collapse into one step here;
+                // the release anchor sees the frame done the
+                // moment it exists.
+                let ord = comp.note_render_submitted("NESTED-1");
+                comp.note_render_fence("NESTED-1", ord);
                 // The parent consumed the previous commit between
                 // ticks — same anchor a DRM page-flip event gives.
                 comp.note_flip_landed("NESTED-1");
@@ -406,6 +414,20 @@ pub fn run() -> Result<()> {
         // Push outbound wayland traffic to our clients.
         if let Some(d) = state.comp.as_mut().and_then(|c| c.display.as_mut()) {
             let _ = d.flush_clients();
+        }
+        // The frame-rate cap the design intends: presents on real
+        // hardware are vblank-bound, but a busy event stream makes
+        // this loop's poll return instantly — client commits are
+        // events, so a frame-paced client plus unthrottled presents
+        // form a self-accelerating cycle (~1700 fps in headless
+        // weston, ten times any physical display). That artifact
+        // trips the commit-flood guard on perfectly honest pacing
+        // clients. Hold each iteration to ~15 ms like a 66 Hz
+        // panel: events still pump every iteration, only the
+        // present cadence is bounded.
+        let spent = iter_start.elapsed();
+        if spent < std::time::Duration::from_millis(15) {
+            std::thread::sleep(std::time::Duration::from_millis(15) - spent);
         }
     }
     Ok(())

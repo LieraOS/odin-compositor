@@ -96,6 +96,19 @@ output, floating on the right](docs/screenshot.png)
 cargo build --release
 ```
 
+### 1b. Or build the .deb package
+
+```sh
+./build-deb.sh
+sudo dpkg -i ~/odin-compositor_*_amd64.deb
+```
+
+The package carries the complete session file set — compositor
+binary, session launcher, desktop entry, portal backend map.
+Never hand-assemble a stripped package: dpkg removes files that
+vanish from the list during an upgrade, which uninstalls the
+session launcher and breaks login.
+
 ### 2. Install the session files
 
 ```sh
@@ -181,6 +194,7 @@ compositor, not a shell. It grows as real needs show up:
 |--------|--------|
 | `spawn <command>` | Launch a client (inherits `WAYLAND_DISPLAY`, and `DISPLAY` once Xwayland is up) |
 | `cycle-focus` | Cycle keyboard focus through windows |
+| `close` | Ask the focused window to close (default `Super+Q`; in the city its tower disappears) |
 | `toggle-layout` | Flip the pointer's output between floating and tiling |
 | `ws-<n>` | Switch the output under focus to workspace `n` (1–9) |
 | `mv-<n>` | Send the focused window to workspace `n` (1–9) |
@@ -209,6 +223,7 @@ busctl --user call org.liera.Odin /org/liera/Odin \
 |-------|--------|
 | Scroll on empty scene space | Fly along the view axis (horizontal scroll strafes) |
 | Left-drag on empty scene space | Orbit the camera — the world follows the pointer |
+| Right-drag on empty scene space | Swipe-fly through the city — pull down to fly forward, sideways to strafe (`camera.swipe` tunes the rate). Inside the city the right button belongs to the camera: the desktop context menu does not exist there |
 | Two fingers (touchscreen) | Pinch flies, midpoint drag orbits |
 | `W` + arrows / `PgUp`/`PgDn` | Keyboard fallback: fly/turn/raise |
 | Click / tap a billboard | Focus the window; typing reaches the client |
@@ -217,6 +232,19 @@ The ownership rule: billboards, panels and menus keep their
 input — scrolling over a window is window scrolling. Empty
 scene space (sky, floor, the desktop backdrop) belongs to the
 camera.
+
+The membership law: while an output runs spatial, its whole
+workspace lives in the city — windows join no matter when or
+where they appear. The city is a parallel, autonomous view:
+nothing is ever hidden from the flat outputs — a window
+positioned on a floating monitor renders there as always and
+stands in the city as a building at the same time. On the
+spatial output itself the building replaces the flat draw, so
+nothing ever doubles there. What is born inside the city stays
+inside it — its flat position lands on the spatial output's
+own region, invisible to every flat monitor. The workspace
+number is the border between the worlds: what you want purely
+in 2D goes to another workspace.
 
 Scene and camera parameters are runtime-tunable over the same
 bus — `scene.bg`, `camera.fov`,

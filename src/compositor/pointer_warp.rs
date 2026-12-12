@@ -53,12 +53,14 @@ impl Dispatch<WpPointerWarpV1, ()> for CompState {
                 // Serial check — the client must quote a real
                 // enter serial it received. Any surface of the
                 // client counts per spec.
+                *state.warp_stat_req.lock().unwrap() += 1;
                 let valid = state
                     .last_enter_serial
                     .get(&client.id())
                     .map(|s| *s == serial)
                     .unwrap_or(false);
                 if !valid || !surface.is_alive() {
+                    *state.warp_stat_serial.lock().unwrap() += 1;
                     return;
                 }
                 let Some(sd) = surface.data::<SurfaceData>() else {
@@ -84,6 +86,7 @@ impl Dispatch<WpPointerWarpV1, ()> for CompState {
                     .map(|c| c.id() == client.id())
                     .unwrap_or(false);
                 if !(focused || grabbed) || !our_pointer {
+                    *state.warp_stat_focus.lock().unwrap() += 1;
                     return;
                 }
                 // Bounds rule — outside the surface is a reject.
@@ -98,6 +101,7 @@ impl Dispatch<WpPointerWarpV1, ()> for CompState {
                 // confine gets clamped, which is correct).
                 let (gx, gy) = state.local_origin(&surface);
                 let (ox, oy) = *sd.offset.lock().unwrap();
+                *state.warp_stat_done.lock().unwrap() += 1;
                 state.ptr_motion(gx + ox as f64 + lx, gy + oy as f64 + ly);
             }
             wp_pointer_warp_v1::Request::Destroy => {}

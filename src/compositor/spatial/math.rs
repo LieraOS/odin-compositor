@@ -49,7 +49,8 @@ pub fn scale(x: f32, y: f32, z: f32) -> Mat4 {
     m
 }
 
-/// Rotation about Y (yaw) — billboards turn to face the street.
+/// Rotation about Y (yaw).
+#[cfg(test)]
 pub fn rot_y(rad: f32) -> Mat4 {
     let (s, c) = rad.sin_cos();
     [

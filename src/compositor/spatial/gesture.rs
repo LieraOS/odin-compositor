@@ -23,6 +23,10 @@ use wayland_server::Resource;
 /// normal window path untouched.
 pub(crate) const BTN_LEFT: u32 = 0x110;
 
+/// The right button — inside the city it belongs to the camera,
+/// never to a desktop menu.
+pub(crate) const BTN_RIGHT: u32 = 0x111;
+
 impl CompState {
     /// Left press on empty space — claims the button for the
     /// orbit grab, swallowing the press (nobody else owns it).
@@ -76,29 +80,13 @@ impl CompState {
                     bus.prop_activated(&id);
                 }
                 tracing::info!(prop = %id, "scene prop activated");
-                // City towers open their location — the first
-                // step of the vision: you see a storage tower's
-                // contents when you go to it. The id encodes
-                // the real place: home maps to the user's home,
-                // everything else is the mount target itself.
-                // No mock content, ever — the file manager at
-                // the real directory is the honest first answer.
-                if let Some(rest) = id.strip_prefix("city/") {
-                    let path = if rest == "home" {
-                        std::env::var("HOME").unwrap_or_else(|_| "/".into())
-                    } else {
-                        // /proc/mounts escapes spaces as \040 —
-                        // decode so the path is real again.
-                        rest.replace("\\040", " ")
-                    };
-                    // Shell-quote by construction: single quotes
-                    // around the path, embedded ones escaped.
-                    let q = path.replace('\'', "'\\''");
-                    crate::spawn::spawn_cmd(
-                        &format!("valkyrie '{q}'"),
-                        self.x_display,
-                    );
-                }
+                // What a tower click MEANS is city business that
+                // lives inside the city — facade reading and the
+                // descent arrive with phases 3/5. Never the old
+                // answer of flinging a file manager onto some
+                // other monitor: whatever activation does happens
+                // in here, so the click is the bus signal only
+                // until the city grows its content.
                 true
             }
             _ => false,
@@ -128,6 +116,63 @@ impl CompState {
         // which is the camera looking left.
         sp.yaw -= (dx * rate) as f32;
         sp.pitch = (sp.pitch + (dy * rate) as f32).clamp(-1.45, 1.45);
+        self.damage_everything();
+        true
+    }
+
+    /// Right press on empty scene space — claims the button for
+    /// the swipe-flight grab, swallowing the press. This IS the
+    /// city's right-button law: held on empty space the camera
+    /// owns the gesture, so the desktop context menu can never
+    /// appear inside the city — there is nothing to dismiss it
+    /// for. Right presses on buildings fall through to the
+    /// normal path untouched.
+    pub(crate) fn spatial_fly_press(&mut self, button: u32, x: f64, y: f64) -> bool {
+        if button != BTN_RIGHT || self.spatial.fly {
+            return false;
+        }
+        if !self.spatial_at(x, y) || !self.scene_space_at(x, y) {
+            return false;
+        }
+        self.spatial.fly = true;
+        true
+    }
+
+    /// The right release ending a swipe-flight is swallowed —
+    /// the client never saw the press either.
+    pub(crate) fn spatial_fly_release(&mut self, button: u32) -> bool {
+        if button != BTN_RIGHT || !self.spatial.fly {
+            return false;
+        }
+        self.spatial.fly = false;
+        true
+    }
+
+    /// Swipe-flight motion — world-follow semantics like a map
+    /// grab: pulling downward draws the scene toward you, which
+    /// flies the camera forward along the view direction;
+    /// horizontal drags strafe. Runs until the release no
+    /// matter where the pointer roams.
+    pub(crate) fn spatial_fly_motion(&mut self, dx: f64, dy: f64) -> bool {
+        if !self.spatial.fly {
+            return false;
+        }
+        let rate = self.spatial.swipe_speed as f64;
+        let sp = &mut self.spatial;
+        let (sy, cy) = sp.yaw.sin_cos();
+        let (spc, cpc) = sp.pitch.sin_cos();
+        // Forward is the full view direction — flight goes where
+        // you look; strafing stays horizontal so a level drag
+        // never digs into the floor.
+        let fwd = [sy * cpc, spc, -cy * cpc];
+        let right = [cy, 0.0, sy];
+        for a in 0..3 {
+            let delta = (fwd[a] as f64 * dy - right[a] as f64 * dx) * rate;
+            sp.eye[a] += delta as f32;
+        }
+        // Never sink through the floor — same law the drive
+        // keys obey.
+        sp.eye[1] = sp.eye[1].max(80.0);
         self.damage_everything();
         true
     }

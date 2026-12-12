@@ -90,3 +90,32 @@ pub fn publish(socket: &str, x_display: Option<u32>) {
         .status();
     debug!(?status, "graphical session targets started");
 }
+
+/// Is another compositor instance already serving this user's
+/// session? True when any odin socket in the runtime directory
+/// OTHER than our own accepts a connection — a live listener is
+/// a running compositor, and only one of those is the session.
+/// Stale socket files from crashed runs fail the connect and
+/// are correctly ignored; fresh boots find nothing at all.
+pub fn parallel_session_alive() -> bool {
+    let dir = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return false,
+    };
+    let own = crate::spawn::socket_name();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("odin-") || name.ends_with(".lock") || name == own {
+            continue;
+        }
+        if std::os::unix::net::UnixStream::connect(e.path()).is_ok() {
+            debug!(socket = name, "parallel compositor session detected");
+            return true;
+        }
+    }
+    false
+}

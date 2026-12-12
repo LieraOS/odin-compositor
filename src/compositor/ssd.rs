@@ -160,6 +160,7 @@ impl CompState {
             };
             if !self.ssd_on(sd)
                 || sd.minimized.load(std::sync::atomic::Ordering::SeqCst)
+                || sd.city.load(std::sync::atomic::Ordering::SeqCst)
                 || !self.ws_visible(surf)
             {
                 continue;
@@ -375,6 +376,7 @@ impl CompState {
                     return; // same chrome glyph already up — nothing to do
                 }
                 self.cursor_img = Some(img);
+                self.cursor_hidden = None;
                 self.ssd_cursor = Some(name.to_string());
                 self.cursor_gen += 1;
                 // A 128px rect at the pointer covers the old and

@@ -42,6 +42,11 @@ pub struct SpatialState {
     /// depth step.
     pub street_width: f32,
     pub row_spacing: f32,
+    /// Logical size of a city window — the tower IS the program,
+    /// so every city citizen is configured to this width x height
+    /// and its four outer walls carry the content undistorted.
+    pub tower_w: f32,
+    pub tower_h: f32,
     /// Floor line grid: world step and premultiplied tint.
     pub grid_step: f32,
     pub grid_rgba: [f32; 4],
@@ -60,12 +65,20 @@ pub struct SpatialState {
     /// Pointer orbit armed — a left-drag that started on empty
     /// scene space grabs the camera until the button releases.
     pub orbit: bool,
+    /// Pointer fly armed — a right-drag that started on empty
+    /// scene space grabs the camera for swipe-flight until the
+    /// button releases. The city's right-button law: held on
+    /// empty space it flies, it never opens the desktop menu.
+    pub fly: bool,
     /// Camera speed parameters — all three are parameter-tree
     /// keys (`camera.orbit` rad/px, `camera.scroll` units per
     /// scroll unit, `camera.pinch` units per pinch px).
     pub orbit_speed: f32,
     pub scroll_speed: f32,
     pub pinch_speed: f32,
+    /// Swipe-flight speed — world units per dragged pixel while
+    /// the right-button fly grab is held (`camera.swipe`).
+    pub swipe_speed: f32,
     /// Pushed scene objects — the provider-owned city content.
     /// The compositor renders geometry only; what a prop means
     /// is entirely the provider's business.
@@ -135,6 +148,8 @@ impl Default for SpatialState {
             fov: 62f32.to_radians(),
             street_width: 1500.0,
             row_spacing: 1900.0,
+            tower_w: 800.0,
+            tower_h: 1700.0,
             grid_step: 600.0,
             grid_rgba: [0.05, 0.35, 0.5, 0.55],
             sky_rgba: [0.008, 0.012, 0.03, 1.0],
@@ -142,11 +157,15 @@ impl Default for SpatialState {
             last_drive: std::time::Instant::now(),
             gesture: None,
             orbit: false,
+            fly: false,
             orbit_speed: 0.004,
             // Calibrated against live user testing — 100 read as
             // crawling, 200-300 as natural city flight.
             scroll_speed: 250.0,
             pinch_speed: 6.0,
+            // Calibrated so one full swipe crosses roughly one
+            // street row — repeatable gestures beat fast ones.
+            swipe_speed: 6.0,
             props: BTreeMap::new(),
             // Backdated — the first tick scans immediately,
             // so the city is there when the user first looks.
@@ -206,6 +225,8 @@ impl SpatialState {
         self.eye[2] = param_f32(cfg, "camera.z", self.eye[2]);
         self.street_width = param_f32(cfg, "street.width", self.street_width).max(200.0);
         self.row_spacing = param_f32(cfg, "street.spacing", self.row_spacing).max(300.0);
+        self.tower_w = param_f32(cfg, "tower.width", self.tower_w).clamp(300.0, 2400.0);
+        self.tower_h = param_f32(cfg, "tower.height", self.tower_h).clamp(400.0, 6000.0);
         self.grid_step = param_f32(cfg, "grid.step", self.grid_step).max(50.0);
         self.grid_rgba = param_color(cfg, "grid.color", self.grid_rgba);
         self.sky_rgba = param_color(cfg, "scene.bg", self.sky_rgba);
@@ -214,6 +235,7 @@ impl SpatialState {
         self.orbit_speed = param_f32(cfg, "camera.orbit", self.orbit_speed).clamp(0.0005, 0.05);
         self.scroll_speed = param_f32(cfg, "camera.scroll", self.scroll_speed).max(1.0);
         self.pinch_speed = param_f32(cfg, "camera.pinch", self.pinch_speed).max(0.1);
+        self.swipe_speed = param_f32(cfg, "camera.swipe", self.swipe_speed).max(0.5);
     }
 }
 

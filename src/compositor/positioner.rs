@@ -244,11 +244,18 @@ fn anchor_x(a: xdg_positioner::Anchor, rx: i32, rw: i32) -> i32 {
     }
 }
 
+/// Horizontal displacement of the popup's left edge relative to
+/// the anchor point. The spec: "the child surface will be placed
+/// TOWARDS the specified gravity" — right-gravity grows the popup
+/// rightward off the anchor point (left edge ON it, dx=0),
+/// left-gravity grows it leftward (right edge on it, dx=w). An
+/// inversion here mirrors every menu across its anchor — GTK
+/// menus land exactly their own width left of where they belong.
 fn gravity_dx(g: xdg_positioner::Gravity, w: i32) -> i32 {
     use xdg_positioner::Gravity as G;
     match g {
-        G::TopLeft | G::BottomLeft | G::Left => 0,
-        G::TopRight | G::BottomRight | G::Right => w,
+        G::TopLeft | G::BottomLeft | G::Left => w,
+        G::TopRight | G::BottomRight | G::Right => 0,
         _ => w / 2,
     }
 }
@@ -350,8 +357,23 @@ mod tests {
         s.gravity = Gravity::BottomRight;
         let (rel, _) = resolve_constrained(s, (400, 400), (0, 0), (0, 0, 1920, 1080));
         // anchor point = right edge x=110, bottom y=40;
-        // gravity BottomRight: popup's top-RIGHT corner on the
-        // point → x = 110 - 200 = -90.
-        assert_eq!(rel, (-90, 40));
+        // gravity BottomRight: the popup is placed TOWARDS
+        // bottom-right (spec) — its top-LEFT corner sits on the
+        // point → x = 110, y = 40.
+        assert_eq!(rel, (110, 40));
+    }
+
+    #[test]
+    fn gravity_bottom_left_grows_leftward() {
+        // The mirrored corner: bottom_left gravity places the
+        // popup towards bottom-left — its top-RIGHT corner on
+        // the anchor point.
+        let mut s = spec();
+        s.anchor = Anchor::BottomLeft;
+        s.gravity = Gravity::BottomLeft;
+        let (rel, _) = resolve_constrained(s, (400, 400), (0, 0), (0, 0, 1920, 1080));
+        // anchor point = left edge x=10, bottom y=40;
+        // popup grows leftward → x = 10 - 200 = -190.
+        assert_eq!(rel, (-190, 40));
     }
 }

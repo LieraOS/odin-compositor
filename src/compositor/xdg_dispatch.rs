@@ -145,24 +145,31 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for CompState {
                     .and_then(|xs| xs.data::<wl_surface::WlSurface>().cloned())
                     .unwrap_or_else(|| surf.clone());
                 let pos_data = positioner.data::<Positioner>();
+                // Positioner space IS the parent's window-geometry
+                // space (xdg-shell spec) — so the size the anchor
+                // rect lives in is the geometry size, not the raw
+                // buffer (a CSD shadow margin would otherwise
+                // inflate the parent and displace the default
+                // anchor by exactly those margins).
                 let parent_size = parent_surf
                     .data::<SurfaceData>()
-                    .and_then(|sd| {
-                        sd.shown_buf
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|b| b.data::<super::BufInfo>().map(|bi| (bi.w, bi.h)))
+                    .map(|sd| {
+                        let g = *sd.win_geom.lock().unwrap();
+                        if g.2 > 0 && g.3 > 0 {
+                            (g.2, g.3)
+                        } else {
+                            state.surf_size(sd)
+                        }
                     })
                     .unwrap_or((0, 0));
                 // Constraint solving runs in GLOBAL space: the
                 // parent's output usable rect bounds the popup —
                 // a context menu near the screen edge flips/slides
-                // back inside instead of clipping off-screen.
-                let parent_pos = parent_surf
-                    .data::<SurfaceData>()
-                    .map(|sd| *sd.pos.lock().unwrap())
-                    .unwrap_or((0, 0));
+                // back inside instead of clipping off-screen. For
+                // a nested popup the parent is itself a popup —
+                // its chain-resolved geometry position, not the
+                // never-written SurfaceData pos.
+                let parent_pos = state.geom_pos_of(&parent_surf, 0);
                 let usable = state
                     .output_of(&parent_surf)
                     .map(|o| state.usable_rect_of(&o.name))
@@ -193,13 +200,60 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for CompState {
                         };
                         (spec, ((0, 0), (0, 0)))
                     });
-                info!(?rel, ?size, "xdg popup created");
+                // Placement forensics — the full positioner input
+                // set and both coordinate frames, named per client.
+                // A mispositioned menu is only explainable when the
+                // anchor rect, the parent's geometry frame and the
+                // popup's own window geometry are all on record.
+                {
+                    let who = surf
+                        .client()
+                        .and_then(|c| state.client_names.get(&c.id()).cloned())
+                        .unwrap_or_else(|| "?".into());
+                    let parent_is_popup = state
+                        .popups
+                        .iter()
+                        .any(|q| q.surf.id() == parent_surf.id());
+                    let parent_geom = parent_surf
+                        .data::<SurfaceData>()
+                        .map(|sd| *sd.win_geom.lock().unwrap())
+                        .unwrap_or((0, 0, 0, 0));
+                    info!(
+                        client = %who,
+                        ?rel,
+                        ?size,
+                        anchor_rect = ?spec.anchor_rect,
+                        anchor = ?spec.anchor,
+                        gravity = ?spec.gravity,
+                        offset = ?spec.offset,
+                        parent_pos = ?parent_pos,
+                        parent_size = ?parent_size,
+                        parent_geom = ?parent_geom,
+                        parent_is_popup,
+                        "xdg popup created"
+                    );
+                }
+                // Popups inherit the parent's world domain — a
+                // city app's menu is a city object, a flat app's
+                // menu stays flat. Without the inheritance the
+                // flag would default to flat and every menu in
+                // the city would be invisible there.
+                if let (Some(psd), Some(sd)) = (
+                    parent_surf.data::<SurfaceData>(),
+                    surf.data::<SurfaceData>(),
+                ) {
+                    let c = psd.city.load(std::sync::atomic::Ordering::SeqCst);
+                    sd.city.store(c, std::sync::atomic::Ordering::SeqCst);
+                    sd.dom_managed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 // Popups don't join the stacking order — they track
                 // their parent and draw above everything.
                 state.popups.push(Popup {
                     surf: surf.clone(),
                     parent: parent_surf,
                     obj: pop.clone(),
+                    xsurf: xs.clone(),
+                    grabbed: false,
                     rel,
                     size,
                     spec,
@@ -220,7 +274,14 @@ impl Dispatch<xdg_surface::XdgSurface, wl_surface::WlSurface> for CompState {
                 width,
                 height,
             } => {
-                info!(x, y, width, height, "client set window geometry");
+                // Client identity rides along — a resize loop
+                // (oscillating identical geometry re-sets) must
+                // name its driver, not just its numbers.
+                let who = surf
+                    .client()
+                    .and_then(|c| state.client_names.get(&c.id()).cloned())
+                    .unwrap_or_else(|| "?".into());
+                info!(x, y, width, height, client = %who, "client set window geometry");
                 if let Some(sd) = surf.data::<SurfaceData>() {
                     *sd.win_geom.lock().unwrap() = (x, y, width, height);
                 }
@@ -404,8 +465,65 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for CompState {
     ) {
         match request {
             xdg_popup::Request::Grab { .. } => {
-                // Popup grab — keep the popup focused while open;
-                // dismissal happens on outside click in ptr_button.
+                // Mark the grab — while any grabbed popup lives,
+                // pointer routing is confined to its owning
+                // client (ptr_enter). The serial validation the
+                // spec demands (grab must answer an implicit
+                // press) is lenient here on purpose: toolkits
+                // only ever grab in direct response to one.
+                if let Some(p) = state.popups.iter_mut().find(|p| p.obj.id() == pop.id()) {
+                    p.grabbed = true;
+                }
+            }
+            xdg_popup::Request::Reposition { positioner, token } => {
+                // Toolkit-initiated re-placement of a live popup —
+                // scrolling GTK/Qt menus slide their positioner
+                // instead of recreating the popup. The spec answer
+                // is the triple repositioned + popup.configure +
+                // surface.configure, in that order.
+                let Some(idx) = state.popups.iter().position(|p| p.obj.id() == pop.id()) else {
+                    return;
+                };
+                let Some(pos_data) = positioner.data::<Positioner>() else {
+                    return;
+                };
+                let spec = pos_data.spec();
+                let parent_surf = state.popups[idx].parent.clone();
+                let parent_size = parent_surf
+                    .data::<SurfaceData>()
+                    .map(|sd| {
+                        let g = *sd.win_geom.lock().unwrap();
+                        if g.2 > 0 && g.3 > 0 {
+                            (g.2, g.3)
+                        } else {
+                            state.surf_size(sd)
+                        }
+                    })
+                    .unwrap_or((0, 0));
+                let parent_pos = state.geom_pos_of(&parent_surf, 0);
+                let usable = state
+                    .output_of(&parent_surf)
+                    .map(|o| state.usable_rect_of(&o.name))
+                    .unwrap_or_else(|| state.layout.primary_rect());
+                let (rel, size) =
+                    super::positioner::resolve_constrained(spec, parent_size, parent_pos, usable);
+                // Repaint both footprints — the menu vacates one
+                // screen rect and occupies another.
+                let old = state.popup_abs(&state.popups[idx]);
+                let old_size = state.popups[idx].size;
+                state.damage.push((old.0, old.1, old_size.0, old_size.1));
+                let p = &mut state.popups[idx];
+                p.spec = spec;
+                p.rel = rel;
+                p.size = size;
+                p.obj.repositioned(token);
+                p.obj.configure(rel.0, rel.1, size.0, size.1);
+                let serial = state.next_serial_pub();
+                let p = &state.popups[idx];
+                p.xsurf.configure(serial);
+                let new = state.popup_abs(p);
+                state.damage.push((new.0, new.1, size.0, size.1));
+                info!(?rel, ?size, "xdg popup repositioned");
             }
             xdg_popup::Request::Destroy => {
                 state.popups.retain(|p| p.obj.id() != pop.id());

@@ -51,6 +51,9 @@ pub struct SpatialScene {
     /// Surface id → index into `items` — the renderer looks a
     /// 2D-scene surface up here to draw it spatially.
     pub by_surf: HashMap<wayland_server::backend::ObjectId, usize>,
+    /// Every item index a surface is drawn at — a tower shows its
+    /// window on four walls, popups and subsurfaces on one.
+    pub faces: HashMap<wayland_server::backend::ObjectId, Vec<usize>>,
     pub slots: Vec<Slot>,
     /// Prop faces the pointer pick can hit — ids ride along so
     /// activation reports WHICH prop was clicked.
@@ -81,18 +84,6 @@ fn child_on_plane(
             &translate(rx / bw, ry / bh, -eps),
             &scale(cw / bw, ch / bh, 1.0),
         ),
-    )
-}
-
-/// Billboard model matrix for a surface of size (w,h) standing
-/// on the floor at lateral `x`, depth `z`, yawed `face` to look
-/// at the street: unit quad origin at the top-left, v downward.
-fn billboard(x: f32, base_y: f32, z: f32, face: f32, w: f32, h: f32) -> Mat4 {
-    // Top edge at base_y+h; local v=0 is the texture's top row
-    // so the Y scale is negative (v grows downward in world).
-    mul(
-        &mul(&translate(x, base_y + h, z), &rot_y(face)),
-        &scale(w, -h, 1.0),
     )
 }
 
@@ -166,7 +157,7 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32, out_name: &str) -> Spatial
         let Some(sd) = surf.data::<crate::compositor::SurfaceData>() else {
             continue;
         };
-        if sd.minimized.load(std::sync::atomic::Ordering::SeqCst) || !state.ws_visible(surf) {
+        if sd.minimized.load(std::sync::atomic::Ordering::SeqCst) {
             continue;
         }
         // Per-output city: a window belongs to the scene of the
@@ -184,106 +175,74 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32, out_name: &str) -> Spatial
         }
         let side = (i % 2) as f32 * 2.0 - 1.0; // 0 → left, 1 → right
         let row = (i / 2) as f32;
-        let x = side * sp.street_width;
-        let z = -row * sp.row_spacing;
-        // Face the street centre — the left row looks right
-        // (+X), the right row looks left (−X): rot_y ±90°.
-        let face = if side < 0.0 {
-            std::f32::consts::FRAC_PI_2
-        } else {
-            -std::f32::consts::FRAC_PI_2
-        };
-        let model = billboard(x, 0.0, z, face, bw as f32, bh as f32);
+        let (wf, hf) = (bw as f32, bh as f32);
+        // The tower IS the program — a fixed box whose four outer
+        // walls carry the window's pixels, each wall readable from
+        // outside and never mirrored. The footprint is a square
+        // as wide as the window, the height is the window's height
+        // (the client is configured to the tower's proportions at
+        // birth, so nothing is stretched). Nothing rotates: the
+        // building stands, and wherever you walk around it you
+        // meet the same picture.
+        let cx = side * (sp.street_width + wf * 0.5);
+        let cz = -row * sp.row_spacing;
+        let (x0, x1) = (cx - wf * 0.5, cx + wf * 0.5);
+        let (z0, z1) = (cz - wf * 0.5, cz + wf * 0.5);
+        let qf = super::props::quad_from;
+        // Top-left corner and rightward edge of each wall, as seen
+        // from OUTSIDE: south (+z), north (−z), east (+x), west (−x).
+        let faces: [(Vec3, Vec3); 4] = [
+            ([x0, hf, z1], [wf, 0.0, 0.0]),
+            ([x1, hf, z0], [-wf, 0.0, 0.0]),
+            ([x1, hf, z1], [0.0, 0.0, -wf]),
+            ([x0, hf, z0], [0.0, 0.0, wf]),
+        ];
         let alpha = sd.alpha.lock().unwrap().unwrap_or(1.0) as f32;
-        let model_inv = invert(&model).unwrap_or_else(identity);
-        by_surf.insert(surf.id(), items.len());
-        items.push(SpatialItem {
-            surf: Some(surf.clone()),
-            mvp: mul(&pv, &model),
-            tint: [alpha, alpha, alpha, alpha],
-        });
-        // The tower body — built from the face's own transform,
-        // never from assumptions: the billboard's true world
-        // corners come out of its model matrix, the body slides
-        // off along the face normal pointing away from the
-        // street centre. Flush by construction.
+        let mut face_models: Vec<Mat4> = Vec::with_capacity(4);
+        for (k, (tl, ax)) in faces.iter().enumerate() {
+            let m = qf(*tl, *ax, [0.0, -hf, 0.0]);
+            if k == 0 {
+                by_surf.insert(surf.id(), items.len());
+            }
+            items.push(SpatialItem {
+                surf: Some(surf.clone()),
+                mvp: mul(&pv, &m),
+                tint: [alpha, alpha, alpha, alpha],
+            });
+            face_models.push(m);
+        }
+        let model = face_models[0];
         {
-            let pt = |lx: f32, ly: f32| {
-                let w4 = mul_v4(&model, [lx, ly, 0.0, 1.0]);
-                [w4[0], w4[1], w4[2]]
-            };
-            let c00 = pt(0.0, 0.0);
-            let c10 = pt(1.0, 0.0);
-            let c01 = pt(0.0, 1.0);
-            let c11 = pt(1.0, 1.0);
-            let e_lat = [c10[0] - c00[0], c10[1] - c00[1], c10[2] - c00[2]];
-            let e_ver = [c01[0] - c00[0], c01[1] - c00[1], c01[2] - c00[2]];
-            let w = (e_lat[0] * e_lat[0] + e_lat[1] * e_lat[1] + e_lat[2] * e_lat[2]).sqrt();
-            let h = (e_ver[0] * e_ver[0] + e_ver[1] * e_ver[1] + e_ver[2] * e_ver[2]).sqrt();
-            // Face normal from the cross product — direction
-            // ambiguous, resolved by the street: the body must
-            // grow away from the centre line x=0.
-            let n = [
-                e_lat[1] * e_ver[2] - e_lat[2] * e_ver[1],
-                e_lat[2] * e_ver[0] - e_lat[0] * e_ver[2],
-                e_lat[0] * e_ver[1] - e_lat[1] * e_ver[0],
-            ];
-            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
-            let mut off = [
-                n[0] / nl * (w * 0.18).clamp(120.0, 480.0),
-                n[1] / nl * (w * 0.18).clamp(120.0, 480.0),
-                n[2] / nl * (w * 0.18).clamp(120.0, 480.0),
-            ];
-            // Away from the street centre: the offset's x must
-            // carry the window's own side sign.
-            if off[0] * side < 0.0 {
-                off = [-off[0], -off[1], -off[2]];
-            }
-            let b00 = [c00[0] + off[0], c00[1] + off[1], c00[2] + off[2]];
-            let b10 = [c10[0] + off[0], c10[1] + off[1], c10[2] + off[2]];
-            let b01 = [c01[0] + off[0], c01[1] + off[1], c01[2] + off[2]];
-            let b11 = [c11[0] + off[0], c11[1] + off[1], c11[2] + off[2]];
-            let tint_body = [0.015, 0.07, 0.16, 0.22];
+            let tint_roof = [0.02, 0.08, 0.18, 0.95];
             let tint_edge = [0.20, 0.65, 0.95, 0.85];
-            let qf = super::props::quad_from;
-            let neg = |v: [f32; 3]| [-v[0], -v[1], -v[2]];
-            // Back face plus the four connecting skins — the
-            // front is the live texture itself.
-            let shells = [
-                qf(b00, e_lat, e_ver),
-                qf(c00, off, e_ver),
-                qf(c10, off, e_ver),
-                qf(c01, e_lat, off),
-                qf(c00, e_lat, off),
-            ];
-            let _ = neg;
-            for m in shells {
-                items.push(SpatialItem {
-                    surf: None,
-                    mvp: mul(&pv, &m),
-                    tint: tint_body,
-                });
+            items.push(SpatialItem {
+                surf: None,
+                mvp: mul(&pv, &qf([x0, hf, z0], [wf, 0.0, 0.0], [0.0, 0.0, wf])),
+                tint: tint_roof,
+            });
+            let lw = (wf * 0.012).clamp(3.0, 12.0);
+            let bot = [[x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1]];
+            for c in bot {
+                for m in super::props::wire(c, [c[0], hf, c[2]], lw) {
+                    items.push(SpatialItem { surf: None, mvp: mul(&pv, &m), tint: tint_edge });
+                }
             }
-            // The uprights — what the eye reads as a tower
-            // from across the city.
-            let lw = (w.min(h) * 0.012).clamp(3.0, 12.0);
-            for corner in [c00, c10, b00, b10] {
-                let top = [corner[0] + e_ver[0], corner[1] + e_ver[1], corner[2] + e_ver[2]];
-                for m in super::props::wire(corner, top, lw) {
-                    items.push(SpatialItem {
-                        surf: None,
-                        mvp: mul(&pv, &m),
-                        tint: tint_edge,
-                    });
+            for k in 0..4 {
+                let (a, b) = (bot[k], bot[(k + 1) % 4]);
+                for m in super::props::wire([a[0], hf, a[2]], [b[0], hf, b[2]], lw) {
+                    items.push(SpatialItem { surf: None, mvp: mul(&pv, &m), tint: tint_edge });
                 }
             }
         }
-        slots.push(Slot {
-            surf: surf.clone(),
-            model,
-            model_inv,
-            size: (bw, bh),
-        });
+        for m in &face_models {
+            slots.push(Slot {
+                surf: surf.clone(),
+                model: *m,
+                model_inv: invert(m).unwrap_or_else(identity),
+                size: (bw, bh),
+            });
+        }
+
         // xdg popups hug the parent plane — same orientation,
         // offset along the parent's local axes, nudged toward
         // the viewer so they never z-fight the window.
@@ -388,14 +347,18 @@ pub fn build(state: &CompState, w_px: f32, h_px: f32, out_name: &str) -> Spatial
         .collect();
     // Re-key the surf→item map for the new order.
     let mut by_surf2 = HashMap::with_capacity(by_surf.len());
+    let mut faces2: HashMap<wayland_server::backend::ObjectId, Vec<usize>> =
+        HashMap::with_capacity(by_surf.len());
     for (idx, it) in items.iter().enumerate() {
         if let Some(s) = it.surf.as_ref() {
-            by_surf2.insert(s.id(), idx);
+            by_surf2.entry(s.id()).or_insert(idx);
+            faces2.entry(s.id()).or_default().push(idx);
         }
     }
     SpatialScene {
         items,
         by_surf: by_surf2,
+        faces: faces2,
         slots,
         prop_slots,
         pv_inv,

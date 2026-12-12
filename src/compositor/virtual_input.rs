@@ -64,7 +64,7 @@ impl Dispatch<ZwlrVirtualPointerV1, ()> for CompState {
             // same path as a hardware relative event.
             vp::Request::Motion { dx, dy, .. } => {
                 let (x, y) = state.ptr_pos;
-                state.ptr_motion(x + dx, y + dy);
+                state.ptr_motion_synth(x + dx, y + dy);
             }
             vp::Request::MotionAbsolute {
                 x,
@@ -85,7 +85,7 @@ impl Dispatch<ZwlrVirtualPointerV1, ()> for CompState {
                 } else {
                     state.ptr_pos.1
                 };
-                state.ptr_motion(sx, sy);
+                state.ptr_motion_synth(sx, sy);
             }
             vp::Request::Button {
                 button, state: st, ..

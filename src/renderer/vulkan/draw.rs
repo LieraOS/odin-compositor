@@ -10,6 +10,7 @@ use super::import_worker::ImportWorker;
 use super::{upload, upload_dma, ImpTex, OutputSpec};
 use crate::compositor::shm::DmaRef;
 use anyhow::Result;
+use std::os::fd::AsRawFd;
 use ash::vk;
 
 
@@ -187,9 +188,24 @@ pub(super) fn queue_draw(
             // frame, flooded the worker, and starved second
             // outputs into an import-reap-import loop where no
             // frame ever landed.
+            // The cache now deliberately outlives scene presence
+            // (grace eviction) — pooled buffers recommit after a
+            // frame or two out of view, and object ids recycle
+            // after client-side destroys. The dma-buf inode is
+            // the collision-proof identity: one fstat per drawn
+            // surface per frame — microseconds against an object
+            // creation.
+            let cur_ino = unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(d.fd.as_raw_fd(), &mut st) == 0 {
+                    st.st_ino
+                } else {
+                    0
+                }
+            };
             let need_new = imp
                 .get(&buf_id)
-                .map(|it| it.tex.w != sw as u32 || it.tex.h != sh as u32)
+                .map(|it| it.tex.w != sw as u32 || it.tex.h != sh as u32 || it.ino != cur_ino)
                 .unwrap_or(true);
             if need_new && !imp_bad.contains(&buf_id) {
                 // Import creation runs on the worker thread —
@@ -200,7 +216,8 @@ pub(super) fn queue_draw(
                 // just not zero-copy yet.
                 imp_worker.request(&buf_id, d, sw.max(0) as u32, sh.max(0) as u32);
             }
-            if let Some(it) = imp.get(&buf_id) {
+            if let Some(it) = imp.get_mut(&buf_id) {
+                it.last_seq = frame_seq;
                 // This texture is what the surface shows now —
                 // remember it as the fallback frame for future
                 // in-flight commits.
@@ -218,7 +235,8 @@ pub(super) fn queue_draw(
             // joins the live set so the eviction sweep cannot
             // reap the texture out from under this very draw.
             if let Some(prev) = imp_surf.get(&surf_key).cloned() {
-                if let Some(it) = imp.get(&prev) {
+                if let Some(it) = imp.get_mut(&prev) {
+                    it.last_seq = frame_seq;
                     live.insert(prev);
                     let ds = upload::alloc_ds(&ctx.device, pipe, ds_pool, it.tex.view)?;
                     push_draw(draws, spec, geo, ds, uv, alpha);
@@ -237,8 +255,20 @@ pub(super) fn queue_draw(
         // user's input goes quiet.
         if src.is_null() {
             if dma.is_some() && imp_worker.in_flight(&buf_id) {
-                if let Geo::Ndc { px, py, dw, dh } = geo {
-                    starved.push((*px, *py, *dw, *dh));
+                // The re-damage keeps the frame chain alive until
+                // the import lands. 2D rects damage where the
+                // window sits; a city billboard has no meaningful
+                // 2D rect — its home is the whole spatial output,
+                // so the output's own rect carries the chain.
+                // Without this the chain died the moment the
+                // scene went idle: the adoption at frame start
+                // never ran again and the building's face stayed
+                // empty forever.
+                match geo {
+                    Geo::Ndc { px, py, dw, dh } => starved.push((*px, *py, *dw, *dh)),
+                    Geo::Spatial { .. } => {
+                        starved.push((spec.ox, spec.oy, spec.w as i32, spec.h as i32))
+                    }
                 }
             }
             return Ok(());

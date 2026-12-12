@@ -57,6 +57,23 @@ impl CompState {
     /// ("this screen tiles"), never a global mode. apply_layout
     /// then tiles the flipped-to-tiling output and restores
     /// floating geometry on a flipped-to-floating one.
+    /// Ask the focused window to close — the same polite
+    /// xdg_toplevel.close the titlebar button sends, reachable
+    /// from the keyboard so it works in the city, where windows
+    /// have no 2D titlebar. The client decides (unsaved-changes
+    /// dialogs stay possible); once it unmaps, its tower
+    /// disappears with it.
+    pub fn close_focused(&mut self) {
+        let Some(s) = self.kbd_focus.clone() else {
+            return;
+        };
+        if let Some(sd) = s.data::<SurfaceData>() {
+            if let Some(tl) = sd.xdg_tl.lock().unwrap().as_ref() {
+                tl.close();
+            }
+        }
+    }
+
     pub fn toggle_layout(&mut self) {
         let (px, py) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
         let Some(name) = self
@@ -213,7 +230,15 @@ impl CompState {
     fn ws_toplevels(&self) -> Vec<wl_surface::WlSurface> {
         self.toplevels()
             .into_iter()
-            .filter(|s| self.ws_visible(s))
+            .filter(|s| {
+                // City citizens are no tiling material — the
+                // street layout owns them, the flat arrangement
+                // must never move them.
+                let city = s
+                    .data::<SurfaceData>()
+                    .is_some_and(|sd| sd.city.load(std::sync::atomic::Ordering::SeqCst));
+                !city && self.ws_visible(s)
+            })
             .collect()
     }
 
@@ -249,6 +274,15 @@ impl CompState {
             return false;
         };
         if !out.enabled {
+            return false;
+        }
+        // World-domain law, geometric twin of surf_shown_on —
+        // a rect can never intersect an output whose world the
+        // window does not live in.
+        let city = sd.city.load(std::sync::atomic::Ordering::SeqCst);
+        if sd.dom_managed.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(out.policy, crate::wm::LayoutPolicy::Spatial) != city
+        {
             return false;
         }
         let (px, py) = *sd.pos.lock().unwrap();
@@ -291,6 +325,26 @@ impl CompState {
         if !out.enabled {
             return false;
         }
+        // The world-domain law — the city is its own world, never
+        // a view of the flat one. Spatial outputs show exactly the
+        // city citizens, flat outputs exactly the flat windows,
+        // and nothing crosses in either direction. For city
+        // citizens the workspace and the 2D rect are both
+        // meaningless — the street layout owns their presence.
+        let city = sd.city.load(std::sync::atomic::Ordering::SeqCst);
+        // Chrome — panels, lock screen, drag icons — is no
+        // citizen of either world: it answers to its anchor,
+        // not the domain law, or spatial outputs would freeze
+        // every animated panel anchored there.
+        if !sd.dom_managed.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        if matches!(out.policy, crate::wm::LayoutPolicy::Spatial) {
+            return city;
+        }
+        if city {
+            return false;
+        }
         // Workspace match — a window on another workspace never
         // lands in this output's frame, no matter the geometry.
         if *sd.ws.lock().unwrap() != out.ws {
@@ -330,9 +384,50 @@ impl CompState {
         x + w > ox && y + h > oy && x < ox + ow && y < oy + oh
     }
 
+    /// Whether a commit on `surf` can change any pixel an output
+    /// presents. Subsurfaces resolve to their root; only roots that
+    /// are ordered windows are judged — layers, popups, cursors,
+    /// lock surfaces and anything unknown answer true, so the gate
+    /// can only ever suppress work for a window that is provably
+    /// minimized, on a workspace no output shows, or off every
+    /// output. Visibility transitions (workspace switch, minimize,
+    /// move) raise full structural damage themselves, so skipping
+    /// the damage of a hidden commit loses nothing.
+    pub(crate) fn commit_visible_anywhere(&self, surf: &wl_surface::WlSurface) -> bool {
+        let mut root = surf.clone();
+        // Depth-bounded walk: a malformed cycle must not hang.
+        for _ in 0..32 {
+            let parent = root
+                .data::<SurfaceData>()
+                .and_then(|sd| sd.sub_parent.lock().unwrap().clone());
+            match parent {
+                Some(p) => root = p,
+                None => break,
+            }
+        }
+        if !self.order.iter().any(|s| s.id() == root.id()) {
+            return true;
+        }
+        if self.session_locked() {
+            return true;
+        }
+        self.layout
+            .outputs
+            .keys()
+            .any(|name| self.surf_shown_on(&root, name) || self.geo_shown_on(&root, name))
+    }
+
     pub(crate) fn output_of(&self, surf: &wl_surface::WlSurface) -> Option<crate::wm::Output> {
         let sd = surf.data::<SurfaceData>()?;
-        let (px, py) = *sd.pos.lock().unwrap();
+        // Popup surfaces never carry a pos of their own — their
+        // chain-resolved geometry position is the only truthful
+        // answer. Feeding (0,0) here parks every submenu's
+        // constraint solving on the primary output's usable rect.
+        let (px, py) = if self.popups.iter().any(|p| p.surf.id() == surf.id()) {
+            self.geom_pos_of(surf, 0)
+        } else {
+            *sd.pos.lock().unwrap()
+        };
         let (bw, bh) = sd
             .shown_buf
             .lock()
@@ -367,6 +462,39 @@ impl CompState {
     /// saved geometry back. Fullscreen clients sit the grid out
     /// by contract (games, video players).
     pub fn apply_layout(&mut self) {
+        // The city's citizens never leave it: with no spatial
+        // output left they simply wait, unseen, for a city to
+        // return — a program started in the city must not
+        // surface on a flat monitor. Keyboard focus must not
+        // wait with them though: keystrokes would vanish into
+        // a window nobody can see, so focus moves to a flat
+        // window (or nowhere) while the city is away.
+        if !self
+            .layout
+            .outputs
+            .values()
+            .any(|o| o.enabled && matches!(o.policy, crate::wm::LayoutPolicy::Spatial))
+        {
+            let focus_is_city = self
+                .kbd_focus
+                .as_ref()
+                .and_then(|f| f.data::<SurfaceData>())
+                .is_some_and(|sd| sd.city.load(std::sync::atomic::Ordering::SeqCst));
+            if focus_is_city {
+                let next = self
+                    .order
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.data::<SurfaceData>().is_some_and(|sd| {
+                            !sd.city.load(std::sync::atomic::Ordering::SeqCst)
+                                && !sd.minimized.load(std::sync::atomic::Ordering::SeqCst)
+                        }) && self.ws_visible(s)
+                    })
+                    .cloned();
+                self.set_kbd_focus(next);
+            }
+        }
         self.damage_everything();
         // Only visible-workspace windows participate — hidden
         // ones hold their geometry until the workspace returns.

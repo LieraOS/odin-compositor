@@ -99,7 +99,7 @@ pub fn drain(li: &mut Libinput, comp: &mut crate::compositor::CompState) -> Resu
                 comp.ptr_rel(e.dx(), e.dy(), e.dx_unaccelerated(), e.dy_unaccelerated());
             }
             Event::Pointer(PointerEvent::MotionAbsolute(e)) => {
-                comp.ptr_motion(e.absolute_x(), e.absolute_y());
+                comp.ptr_motion_synth(e.absolute_x(), e.absolute_y());
             }
             Event::Pointer(PointerEvent::Button(e)) => {
                 comp.ptr_button(

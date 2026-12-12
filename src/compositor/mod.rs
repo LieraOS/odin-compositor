@@ -17,6 +17,7 @@ pub mod xpopup;
 pub mod xwin;
 pub use xwin::Xwin;
 pub mod activation;
+pub(crate) mod starve_scan;
 pub mod alpha;
 mod backpressure;
 pub mod bell;
@@ -26,6 +27,7 @@ mod composite;
 pub mod content_type;
 pub mod copy_capture;
 pub mod copy_frame;
+pub mod cursor_present;
 mod cursor_shape;
 pub mod damage;
 pub mod data;
@@ -77,6 +79,7 @@ pub mod settings;
 pub mod shm;
 pub mod spatial;
 pub mod spb;
+pub mod role_pick;
 pub(crate) mod ssd;
 pub mod subsurface;
 pub mod surface;
@@ -218,10 +221,6 @@ pub struct CompState {
     /// client that can only draw ~60 (event backlog = the
     /// seconds-long lag after leaving a hover-repainting menu).
     pub motion_pending: bool,
-    /// Accumulated unaccelerated+accelerated deltas for
-    /// relative-pointer clients — grouped into one event per
-    /// frame like the absolute path.
-    pub rel_pending: (f64, f64, f64, f64),
     /// Buffers swapped out of `shown_buf`, tagged
     /// (sweep, outputs-that-may-still-sample) — released once
     /// every masked output completed a flip submitted AFTER the
@@ -232,18 +231,33 @@ pub struct CompState {
     /// it at once (the window-region flicker that motivated
     /// this).
     pub pending_release: std::collections::VecDeque<(
+        std::time::Instant,
         u64,
-        Vec<String>,
+        Vec<(String, u64)>,
         wl_buffer::WlBuffer,
     )>,
     /// Per-output flip frontier — newest submitted sweep, newest
     /// completed sweep, and the sweeps of flips still in flight.
     /// The release anchor `pending_release` waits on.
     pub flip_state: std::collections::HashMap<String, release::FlipFrontier>,
+    /// Outputs currently scanning a client buffer directly —
+    /// the backend marks these while the lone-fullscreen path
+    /// owns the CRTC. Their releases keep the strict flip
+    /// frontier because there the scanout itself is the buffer
+    /// consumer; everything else releases on render completion.
+    pub direct_scanouts: std::collections::HashSet<String>,
     /// Client-provided cursor surface from wl_pointer.set_cursor.
     pub cursor_surf: Option<wl_surface::WlSurface>,
     /// Cursor hotspot — offset inside the cursor image.
     pub cursor_hotspot: (i32, i32),
+    /// The client that asked for a HIDDEN pointer via
+    /// `wl_pointer.set_cursor(NULL)` — per the protocol a null
+    /// surface hides the cursor image, it does not mean "use the
+    /// default". YouTube hides the pointer over an idle video;
+    /// XWayland forwards it as exactly this request. The hide
+    /// ends when another client takes pointer focus or any client
+    /// arms a real image.
+    pub cursor_hidden: Option<wayland_backend::server::ClientId>,
     /// Themed cursor picked via wp_cursor_shape — Some wins over
     /// cursor_surf (last request wins), cleared by set_cursor.
     pub cursor_img: Option<crate::xcursor::CursorImg>,
@@ -306,6 +320,23 @@ pub struct CompState {
     /// Relative-pointer objects — raw deltas fan out to the
     /// pointer-focused client's objects each motion event.
     pub rel_ptrs: Vec<pointer_ext::ZwpRelativePointerV1>,
+    /// Relative-motion delivery accounting — read by the
+    /// periodic stats line; answers "do relative deltas reach
+    /// the focused client" without per-event log volume.
+    pub rel_stat_sent: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub rel_stat_unmatched: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub rel_stat_nofocus: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub rel_stat_client: std::sync::Arc<std::sync::Mutex<String>>,
+    /// wp_pointer_warp accounting — games warp continuously;
+    /// the drop-reason split localizes a broken warp chain.
+    pub rel_stat_locked: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub warp_stat_req: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub warp_stat_serial: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub warp_stat_focus: std::sync::Arc<std::sync::Mutex<u64>>,
+    pub warp_stat_done: std::sync::Arc<std::sync::Mutex<u64>>,
+    /// Last logged scanout-rejection reason — state-changed
+    /// diagnostics for the direct-scanout decision chain.
+    pub direct_scan_reason: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(i32, i32), String>>>,
     /// At most one live pointer constraint (lock or confine).
     pub constraint: Option<pointer_ext::Constraint>,
     /// Live layer surfaces — panels, wallpapers, launchers. They
@@ -458,6 +489,23 @@ pub struct CompState {
     /// sustained high count means clients re-commit faster than
     /// the cache can hold, or offscreen surfaces still upload.
     pub stat_up_texs: u64,
+    /// Commits since the last stats line whose damage and
+    /// dirty mark were withheld because no output shows the
+    /// window (see `commit_visible_anywhere`).
+    pub stat_hidden_commits: u64,
+    /// Surface rects drawn as nothing because their dmabuf import
+    /// was still in flight with no earlier texture to show — the
+    /// frames in which the wallpaper can show through a window.
+    pub stat_starved: u64,
+    /// Buffer-carrying commits by synchronization mode since the
+    /// last stats line — explicit (wp_linux_drm_syncobj) vs
+    /// implicit dmabuf fence vs implicit with an already-ready fd.
+    /// Shows whether a client (Xwayland on NVIDIA) really uses
+    /// explicit sync or leaves Odin sampling unfenced memory.
+    pub stat_sync_explicit: u64,
+    pub stat_sync_implicit: u64,
+    /// Commits whose dmabuf had to wait (stash) on an implicit fence.
+    pub stat_sync_stashed: u64,
     /// Largest single surface upload seen in the window (KiB)
     /// with its dimensions — names the dominant producer when
     /// `stat_up_kb` runs hot.
@@ -500,6 +548,14 @@ pub struct CompState {
     pub drag: Option<dnd::Drag>,
     /// Held pointer buttons — start_drag requires one down.
     pub ptr_down: u32,
+    /// Implicit button grab — the surface that received the
+    /// first press of the current held sequence. While any
+    /// button is down, motion and button events belong to this
+    /// surface wherever the pointer actually is: toolkits drive
+    /// rubber-band selection, scrollbar drags and press-drag-release
+    /// menu navigation from exactly this guarantee. Cleared when
+    /// the last button releases.
+    pub btn_grab: Option<wl_surface::WlSurface>,
     /// Bound data-control devices — clipboard managers watch
     /// every selection change through these.
     pub ctrl_devices: Vec<wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1>,
@@ -527,8 +583,12 @@ pub struct CompState {
     /// (sweep, output-mask) tagging as `pending_release`: the
     /// client's timeline sees the point once every output that
     /// sampled the buffer flipped past it.
-    pub tsig_pending:
-        std::collections::VecDeque<(u64, Vec<String>, crate::compositor::syncobj::SyncPoint)>,
+    pub tsig_pending: std::collections::VecDeque<(
+        std::time::Instant,
+        u64,
+        Vec<(String, u64)>,
+        crate::compositor::syncobj::SyncPoint,
+    )>,
     /// Primary selection owner — unified SelSrc so a
     /// data-control manager and a wp_primary_selection owner
     /// share the same slot.
@@ -686,6 +746,16 @@ pub struct Popup {
     pub surf: wl_surface::WlSurface,
     pub parent: wl_surface::WlSurface,
     pub obj: wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup,
+    /// The xdg_surface the popup rides on — needed to complete
+    /// the reposition handshake (repositioned + popup.configure
+    /// + surface.configure is the spec-mandated sequence).
+    pub xsurf: wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface,
+    /// Whether the client took the popup grab (xdg_popup.grab)
+    /// — only grabbed popups own the pointer client-wide.
+    /// Tooltips and plain infoboxes are popups WITHOUT a grab:
+    /// treating them as grabbers would swallow every click for
+    /// as long as one floats on screen.
+    pub grabbed: bool,
     /// Positioner-result offset relative to the parent surface.
     pub rel: (i32, i32),
     pub size: (i32, i32),
@@ -693,6 +763,84 @@ pub struct Popup {
     /// reparent (zwlr_layer_surface.get_popup) can re-solve the
     /// placement against the real parent geometry.
     pub spec: crate::compositor::positioner::PosSpec,
+}
+
+impl CompState {
+    /// Buffer origin of a popup in global space. Two coordinate
+    /// frames meet here, and confusing them shifts every menu by
+    /// its shadow margins: the positioner result `rel` is relative
+    /// to the parent's WINDOW GEOMETRY (xdg-shell spec: the anchor
+    /// rectangle "is relative to the window geometry ... of the
+    /// parent surface"), while rendering and hit-testing need the
+    /// BUFFER origin — the geometry origin minus the popup's own
+    /// window-geometry offset. The parent chain resolves in
+    /// geometry space throughout: a submenu's parent is itself a
+    /// popup whose SurfaceData pos is never written, so reading
+    /// it would yield (0,0) and teleport the submenu to the
+    /// screen corner (or the wrong monitor).
+    pub(crate) fn popup_abs(&self, p: &Popup) -> (i32, i32) {
+        let (gx, gy) = self.popup_geom_pos(p, 0);
+        let (ox, oy) = p
+            .surf
+            .data::<SurfaceData>()
+            .map(|sd| {
+                let g = *sd.win_geom.lock().unwrap();
+                (g.0, g.1)
+            })
+            .unwrap_or((0, 0));
+        (gx - ox, gy - oy)
+    }
+
+    /// Geometry origin of a popup in global space — the parent
+    /// chain's geometry origin plus this popup's positioner rel.
+    fn popup_geom_pos(&self, p: &Popup, depth: u8) -> (i32, i32) {
+        let (px, py) = self.geom_pos_of(&p.parent, depth);
+        (px + p.rel.0, py + p.rel.1)
+    }
+
+    /// Global geometry origin of any popup-chain surface — walks
+    /// through popup parents recursively and lands on the root
+    /// window's SurfaceData pos (which IS a geometry origin for
+    /// regular windows — the scene draws pos minus CSD margin).
+    /// Depth-capped: a pathological client must not be able to
+    /// recurse the compositor into a stack overflow.
+    pub(crate) fn geom_pos_of(&self, surf: &wl_surface::WlSurface, depth: u8) -> (i32, i32) {
+        if depth < 8 {
+            if let Some(q) = self.popups.iter().find(|q| q.surf.id() == surf.id()) {
+                return self.popup_geom_pos(q, depth + 1);
+            }
+        }
+        surf.data::<SurfaceData>()
+            .map(|sd| *sd.pos.lock().unwrap())
+            .unwrap_or((0, 0))
+    }
+
+    /// Is a grabbed popup currently open? While one lives, its
+    /// owning client holds the pointer — the xdg_popup grab
+    /// semantics menus are built on. Ungrabbed popups (tooltips)
+    /// never trigger this: they float above the desktop without
+    /// intercepting its input.
+    pub(crate) fn popup_grab_active(&self) -> bool {
+        self.popups
+            .iter()
+            .any(|p| p.grabbed && p.surf.is_alive())
+    }
+
+    /// Workspace visibility of a popup tree — decided by the
+    /// root window at the end of the parent chain. Popup surfaces
+    /// never get a workspace assignment of their own, so a nested
+    /// popup checking its immediate (popup) parent would read a
+    /// default value and vanish on every workspace but the first.
+    pub(crate) fn popup_tree_visible(&self, parent: &wl_surface::WlSurface) -> bool {
+        let mut cur = parent.clone();
+        for _ in 0..8 {
+            match self.popups.iter().find(|q| q.surf.id() == cur.id()) {
+                Some(q) => cur = q.parent.clone(),
+                None => break,
+            }
+        }
+        self.ws_visible(&cur)
+    }
 }
 
 impl CompState {

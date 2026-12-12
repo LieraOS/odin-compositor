@@ -608,6 +608,77 @@
 
 ## Bekannte Probleme
 
+- **Video friert ein bei laufendem Ton, Mausbewegung belebt —
+  Fix gelandet 2026-12-10, Live-Verifikation ausstehend**: Auf
+  SUBSURFACES angeforderte Frame-Callbacks wurden niemals
+  beantwortet — frame_done leerte Toplevels, Popups, Layer-, X11-
+  und Sperroberflächen, aber keinen Subsurface-Baum. Modernes
+  Firefox taktet seine gesamte Video-Pipeline (NativeLayerWayland,
+  synchronisierte Subsurfaces) über Frame-Callbacks der Kind-
+  Ebenen; sobald die VSync-Quelle auf einer Subsurface lag,
+  verklemmte der Kreis permanent: Client wartet auf den Callback,
+  Compositor wartet auf den Commit. Jeder Zufalls-Schaden
+  (Cursor, Uhren-Tick) warf den Present an und belebte es — exakt
+  die gemeldete Signatur. Behoben durch rekursiven Abfluss des
+  Subsurface-Baums jeder sichtbaren Oberfläche beim Present
+  (drain_frames_tree in present.rs). Beweiskette im Nested-Harness
+  (ODIN_NESTED_TEST=subvideo, examples/subvideo_proto_test.rs bildet
+  die Firefox-Struktur nach): unreparierter Compositor friert den
+  Client bei commits=1 callbacks=0 ein; repariert läuft er das
+  volle Fenster mit commits=597 callbacks=596 releases=595
+  dirty_reuse=0. Zwei angrenzende Defekte kamen in derselben
+  Reproduktion hoch und wurden mitbehoben: Das Nested-Backend
+  beschleunigte sich selbst auf ~1700 fps, sobald Client-Commits
+  seinen Poll heiß hielten (die Present-Kadenz ist jetzt auf
+  ~66 Hz gekappt wie eine physische Platte), und die
+  Commit-Flut-Decke von 240/s war statisch — ehrliches Frame-
+  Pacing bei 144 Hz mit zwei Surfaces pro Frame erreicht 288/s,
+  der Kill hätte also auf High-Refresh-Platten Sekunden nach dem
+  ersten Video zugeschlagen; die Decke skaliert jetzt auf das
+  4-fache der schnellsten aktiven Output-Refresh-Rate. NVIDIA-
+  Randnote: Video dekodiert auf dieser Hardware in Software —
+  unter JEDEM Compositor (proprietärer Treiber, kein
+  nvidia-vaapi-driver installiert); die hohe CPU beim Abspielen
+  ist eine Plattform-Eigenschaft, kein Compositor-Defekt.
+  Zero-Copy-NV12 bleibt unabhängig davon eine offene
+  Architektur-Lücke.
+
+- **dpkg-Dateilisten-Verstümmelung bricht den Login — Fix
+  gelandet 2026-12-09**: Handgebaute Minimalpakete trugen nur die
+  Compositor-Binary. Bei einem Upgrade entfernt dpkg jede Datei,
+  die aus der Paketliste verschwand — /usr/bin/startodin-compositor
+  wurde still deinstalliert, und der nächste Login starb vor der
+  ersten Logzeile, direkt zurück zum Display-Manager. Das Paket
+  wird ausschließlich vom build-deb.sh im Repo-Wurzelverzeichnis gebaut, das den
+  vollständigen dokumentierten Satz installiert (Binary,
+  Session-Launcher, Desktop-Eintrag, Portal-Backend-Map).
+
+- **Vergiftung der Aktivierungsumgebung durch Parallel-Instanzen —
+  Fix gelandet 2026-12-08, Verifikation beim nächsten Relog**:
+  Jede Compositor-Instanz publizierte ihren Socket bedingungslos
+  in die dbus/systemd-Aktivierungsumgebung. Eine parallele
+  Instanz (Testläufe auf dem Udev-Pfad) überschrieb
+  WAYLAND_DISPLAY und DISPLAY der laufenden Sitzung mit ihrem
+  eigenen toten Socket — jede dbus-aktivierte App in der echten
+  Sitzung erbte die Leiche und scheiterte auf die
+  gnome-terminal-server-Art („Anzeige kann nicht geöffnet
+  werden", Aktivierungs-Timeout, das Fenster existiert nie). Der
+  erste Fix-Versuch — Publikation erst nach der
+  Output-Initialisierung — war schlimmer als die Krankheit: Die
+  Desktop-Komponenten feuern als systemd-Autostart-Units
+  innerhalb der ersten Sekunde und erben exakt diese Umgebung —
+  eine späte Publikation ist eine zu späte, und die Sitzung
+  kommt leer hoch (portal-gtk „cannot open display" im
+  Boot-Journal). Das endgültige Design behält die ursprüngliche
+  frühe Reihenfolge — publizieren vor dem Session-Spawn — und
+  ergänzt den Guard, der die Krankheit wirklich trifft: Eine
+  Instanz, die einen ANDEREN lebenden Compositor-Socket im
+  Runtime-Verzeichnis findet, ist parallel, nicht die Sitzung,
+  und publiziert nie. Stale Sockets scheitern an ihrer
+  Connect-Probe und werden ignoriert; frische Boots kennen
+  keinen anderen Socket, die echte Sitzung publiziert exakt wie
+  immer.
+
 - **SSD-Grips + Hover-Cursor — Fix gelandet, Verifikation
   offen**: `ssd_pick` trifft jetzt ein unsichtbares
   GRIP-Band um den gesamten dekorierten Extent (inkl.
@@ -795,68 +866,193 @@ Reihenfolge. Alles oben bleibt gültig — das ist die Sequenz.
 - [ ] Nicht-NVIDIA-GPU-Validierung (RADV/ANV, NVK auf dem
       Liera-Kernel), bevor der Switch an Nutzer geht
 
-## Vision — Spatial Desktop („Odin City")
+## Vision — Odin City (der Spatial Desktop)
 
-Der dritte Layout-Modus neben Floating und Tiling: ein
-optionaler 3D-Raum, den der Benutzer bewusst betritt — kein
-reiner 3D-Compositor. Das Konzept: räumliche Visualisierung
-hierarchischer Strukturen — Systemelemente und Datenbäume
-werden als navigierbare 3D-Geometrie angeordnet, weil das
-menschliche Raumgedächtnis Listen deutlich überlegen ist.
-Drei Schichten, nur eine davon Compositor-Arbeit:
+Das Welt-Domänen-Gesetz (besiegelt 2026-12-09, ersetzt das
+Workspace-Mitgliedschaftsgesetz vom 2026-12-08): Die Stadt ist
+ihre eigene Welt, niemals eine Ansicht der flachen. Die Domäne
+eines Fensters wird EINMAL beim Mapping durch den Startkontext
+entschieden — über einem Spatial-Output geboren, ist es für
+immer Stadt-Bürger; alles andere ist flach. Nichts wechselt in
+keine Richtung, nichts spiegelt, nichts ist hinüberziehbar.
+Popups erben die Domäne des Elternfensters. Verlässt der letzte
+Spatial-Output den Modus, warten die Bürger unsichtbar, bis eine
+Stadt zurückkehrt — sie werden NIEMALS flach konvertiert
+(besiegelt 2026-12-09, nachdem ein City-Terminal nach dem
+Zurückschalten als flaches Fenster erschienen war).
+Chrome (Panels, Sperrbildschirm, Drag-Icons) gehört keiner
+Welt und folgt seinem Anker. Sind alle Monitore spatial,
+komponieren sie EINE gemeinsame Stadt.
 
-- [ ] **Räumlicher Launcher (App)** — ein Fullscreen-/
-      Layer-Shell-Wayland-Client, der eine navigierbare
-      3D-Anordnung von Systemelementen rendert; Raycast-Treffer
-      starten Apps via xdg_activation (Kamerafahrt hinein →
-      Valkyrie öffnet). Null Compositor-Arbeit — jede Surface
-      ist bereits eine Vulkan-Textur, die Anordnung ist nur
-      ein Client.
-- [ ] **3D-Dateinavigator (App)** — Verzeichnisse als
-      räumliche Strukturen, in die der Benutzer pro Klick eine
-      Ebene tiefer abtaucht — das fsv-Konzept auf modernem
-      Vulkan neu gebaut; Kandidat für einen räumlichen
-      Ansichtsmodus in Valkyrie. Die Herausforderung ist der
-      Baum-Layout-Algorithmus für große Verzeichnisse, nicht 3D.
-- [~] **Fenster im 3D-Raum (Compositor)** — echte Clients auf
-      3D-Quads unter einer perspektivischen Kamera. `Spatial`
-      ist die dritte `LayoutPolicy` im selben Schaltkreis
-      (pro Output + Default-Baseline — „ein Monitor 3D, der
-      andere 2D" fällt gratis aus dem Modell). Umschalten läuft
-      über die D-Bus-Settings-Schnittstelle (org.liera.Odin.
-      Settings — gelandet), nie über einen magischen Hotkey;
-      die ganze Szene ist parametrisierbar via SetSpatialParam
-      (camera.*, street.*, grid.*, scene.*) für den Ragnar-
-      Settings-Editor.
-      **Gelandet:** Szenen-Builder (Straßen-Layout — Toplevels
-      alternieren links/rechts, vorderstes Fenster am nächsten;
-      Popups und Subsurfaces reiten auf der Eltern-Ebene;
-      Boden-Grid + Sky-Clear), perspektivisch korrekter CPU-
-      Rasterizer mit konservativer Sub-Pixel-Coverage (live im
-      Nested-Backend verifiziert — `ODIN_NESTED_TEST=1` dumpt
-      das Frame), die Vulkan-Spatial-Pipeline (zweite Pipeline
-      am selben Render-Pass, 96-Byte-Push-Block: mvp+uv+tint),
-      Ray-Pick-Pointer-Projektion (nächster Slot gewinnt,
-      Input-Regionen und Client-Gating wie im 2D-Pfad),
-      Kameraflug auf allen drei Eingabewegen — Scroll auf
-      leerem Szenenraum fliegt (horizontal seitwärts),
-      Links-Drag auf leerem Raum orbitiert (World-Follow),
-      Zwei-Finger-Touch-Pinch/-Drag macht dasselbe auf
-      Touchscreens, Super+Pfeile/PgUp bleibt als Tastatur-
-      Fallback; Scroll über einem Billboard erreicht weiterhin
-      das Fenster. HUD-Chrome — Top-/Overlay-Layer, X11-Menüs,
-      IME-Popups, Cursor — bleibt 2D.
-      **Offen:** Der Vulkan-Pfad ist auf echter Hardware
-      ungetestet (braucht eine installierte Session — Nested
-      nutzt den CPU-Rasterizer); Szenen-Stile jenseits des
-      Straßen-Layouts (freie Anordnung, Kategorie-Inseln) sind
-      Parameterbaum-Kandidaten; die Ragnar-Settings-Editor-UI
-      ist der Phase-3-Konsument.
+Das Turm-Gesetz (besiegelt 2026-12-09, ersetzt das verworfene
+Modell „Glasturm mit einem Fenster als Fassadentafel darin"):
+DER TURM IST DAS PROGRAMM. Kein Fenster im Turm, keine Tafel,
+keine separate Inhaltsschicht — die vier Außenwände des Turms
+sind ringsherum das Programm selbst, von jeder Seite aufrecht
+und ungespiegelt lesbar. Das Programm wird bei der Geburt auf
+die Turm-Proportionen konfiguriert (tower.width × tower.height,
+Standard 800×1700), damit der Inhalt die Wände echt füllt statt
+gestreckt zu werden. Annähern vergrößert natürlich, Entfernen
+verkleinert — es bleibt immer der Turm. Das Dach ist ein Dach.
 
-Warum Odin dafür der richtige Ort ist: jede Wayland-Surface
-ist bereits eine GPU-Textur — ein Compositor der labwc-Klasse
-könnte das nie günstig; den kompletten Vulkan-Render-Pfad zu
-besitzen ist genau das, was es machbar macht.
+Eine arbeitende Stadt, keine Demo und kein Filmrequisit: der
+Beweis, dass navigierbarer 3D-Datenraum heute als echte
+Arbeitsumgebung machbar ist. Jede Zeile auf einer Fassade ist
+wahr, jeder Turm ein echter Ort, nichts ist Dekoration, die
+Daten vortäuscht. Dieses Kapitel ist die verabredete Landkarte —
+die Design-Entscheidungen sind hier besiegelt, die Phasen unten
+sind die Bau-Reihenfolge. Besiegelt am 2026-12-08.
+
+### Das Grundgesetz
+
+- Die Stadt ist ein voll funktionsfähiger Arbeitsraum, niemals
+  eine Vitrine. Programme werden in ihr gestartet, in ihr
+  gearbeitet, in ihr geschlossen.
+- Kein Bezug zu irgendeinem Film. Die Inspiration ist die *Idee*
+  navigierbaren Datenraums; die Ausführung ist eigenständig,
+  modern, lesbar, ruhig — keine 1995er-Unruhe.
+- Wahrheit vor Schauspiel: Die Stadt zeigt, was die Maschine
+  wirklich trägt. Eine Stadt, die abgezogenen Speicher zeigt,
+  ist eine Lüge, kein Feature (bereits Regel des Watchers).
+
+### Die Gebäude
+
+- **Große Türme** — echte Speicherorte (Home, Root, eingehängte
+  Laufwerke; Wechselmedien eigen getönt, hotplug-ehrlich).
+- **Kleine Häuser** — die Dinge des Alltags: oft geöffnete
+  Programme und Dokumente. Die Stadt zählt Nutzung und lässt sie
+  nahe der Mitte wachsen; die Hoheit bleibt beim Menschen —
+  Rechtsklick auf ein kleines Haus bietet **festpinnen** (bleibt
+  für immer) und **entfernen** (die Stadt lernt es neu, wenn die
+  Nutzung zurückkehrt).
+- Wiederholung ist erlaubt und gewollt: Dasselbe Verzeichnis
+  darf an mehreren Orten der Stadt auftauchen. Kein globaler
+  Dedupe.
+
+### Fenster-Türme — Programme als Gebäude
+
+- Der Turm IST das Programm (siehe Turm-Gesetz oben): die vier
+  Außenwände tragen ringsherum den Inhalt — von links genauso
+  lesbar wie von rechts, aufrecht, nie spiegelverkehrt. Das
+  Gebäude dreht sich nie; die Lesbarkeit von überall kommt aus
+  den vier Wänden selbst, nicht aus einer rotierenden Schicht.
+- Von oben gesehen: ein Dach ist ein Dach. (Videos/Bilder
+  eventuell später ausgenommen; aktuell nicht die Absicht.)
+- Das Arbeiten dran ist völlig normal: Tastatur und Maus gehören
+  dem Client, Video läuft, alles lebt — egal vor welcher Wand
+  man steht.
+
+### Der Lebenszyklus
+
+- Ein neuer Fenster-Turm entsteht am nächsten freien
+  Straßenplatz in Blickrichtung der Kamera — nie hinter dem
+  Benutzer, die mentale Karte ist der ganze Sinn der Stadt.
+  Selbst gestartete Programme entstehen direkt vorn in
+  Nahdistanz.
+- Die Kamera *fliegt* den Benutzer dann ans Gebäude — geflogen,
+  nicht teleportiert; die Stadt bleibt ein Ort, kein Menü.
+- Beim Schließen löst sich der Turm auf und die Kamera bringt
+  den Benutzer zurück auf die Straße.
+- Von außen hereinkommende Fenster (andere Starter) reihen sich
+  an einem sichtbaren vorderen Platz ein.
+
+### Die Fassaden — Inhalt auf den Türmen
+
+- Ebene eins listet die echten Einträge des Ortes unter ihren
+  wahren Namen — Verzeichnisse und Dateien gleichermaßen.
+- Annäherung/Vertiefung expandiert die Hierarchie; die Kamera
+  führt die Bewegung, damit die Expansion visuell kohärent
+  bleibt.
+- Dateien tragen typweise Farben: Bilder teilen eine
+  Familienfarbe, Archive eine, Pakete eine, Dokumente eine
+  usw.
+- Die Typografie ist modern und lesbar — niemals die
+  Filmschrift.
+- Verzeichnisinhalte werden asynchron gelesen, niemals auf dem
+  Frame-Takt; riesige Verzeichnisse laden in Stufen und sagen
+  das ehrlich („und 4.000 weitere").
+- Die Text-Infrastruktur ist ein eigenes Arbeitspaket:
+  Glyphen-Rasterung, Atlas-Texturen, Zeilenlayout in der
+  Vulkan-Pipeline — nichts davon existiert bisher.
+
+### Das Eingabe-Gesetz in der Stadt
+
+- Rechtsklick **gehalten auf freier Fläche** + Mausbewegung =
+  durch die Stadt swipe-fliegen.
+- Rechtsklick **auf ein Gebäude** = Stadt-Aktionen (Turm
+  erstellen, Gebäude erstellen, kleine Häuser pinnen/entfernen,
+  …).
+- Das normale Desktop-Kontextmenü existiert in der Stadt nicht.
+- Maus und Tastatur sind gleichwertige Bürger.
+
+### Besiegelte Korrekturen (Umfang von Phase 1)
+
+- Programme lassen sich innerhalb der Stadt starten.
+- Kein Monitor-Vorab-Zwang: Fenster gesellen sich zur Stadt,
+  egal wann oder wo sie erscheinen.
+- Ein Klick auf einen Turm öffnet niemals den Dateimanager auf
+  einem anderen Monitor — was immer ein Turm-Klick tut, geschieht
+  in der Stadt.
+- Rechtsklick-Flug ersetzt das Desktop-Menü im Spatial-Modus.
+
+### Gestaltbarkeit
+
+- Der Benutzer gestaltet die eigene Stadt: Himmel, Rasterfarben,
+  Straßenmaße, Kameragefühl, Turmtönungen — der Spatial-
+  Parameterbaum über D-Bus ist der Kanal (bereits gelandet),
+  Ragnar Settings ist die erste Editor-Oberfläche; ein eigenes
+  kleines Werkzeug mag daraus später erwachsen. Der Kanal ändert
+  sich nie, nur das Gesicht.
+
+### Die Phasen — jede eigenständig benutz- und testbar
+
+1. [~] Die Stadt ehrlich machen — ITERIERT 2026-12-08,
+       Live-Verifikation ausstehend: Turm-Klicks schleudern den
+       Dateimanager nicht mehr auf einen anderen Monitor (das
+       Bus-Signal bleibt die ganze Antwort, bis Fassaden kommen);
+       das Mitgliedschaftsgesetz landete — Spatial-Outputs
+       besitzen ihren ganzen Workspace, Geometrie ist kein Tor
+       mehr; Rechts-Drag-Swipe-Flug landete (`camera.swipe`),
+       das Desktop-Menü kann in der Stadt nicht erscheinen. Der
+       erste Livetest brachte den Leere-Wände-Befund: Gebäude
+       rendern als hohle Hüllen ohne ihre Fenster-Gesichter.
+       Ursache zweifach bewiesen — der Flache-Welt-Ausschluss
+       hatte Stadt-Fenster aus der geteilten Szenenliste
+       entfernt, die der Vulkan-Pfad zum Billboard-Zeichnen
+       iteriert (der CPU-Rasterer paintet Spatial-Items
+       unabhängig — darum konnte nested das nie sehen), und das
+       Import-Starvation-Re-Damage übersprang Spatial-Geometrie,
+       sodass frische Imports in einer ruhenden Stadt verhungern
+       konnten. Beides behoben. HINWEIS 2026-12-09: Die hier
+       noch beschriebene Spiegelungs-Regel („Fenster rendern,
+       wo sie positioniert sind, UND stehen in der Stadt") ist
+       durch das Welt-Domänen-Gesetz ERSETZT — nichts spiegelt
+       in keine Richtung. Nested-Selbsttest grün inkl. Spatial-
+       Frame-Dump und Leck-Prüfung (citizens=2, leaked=0 nach
+       Rückschaltung auf Floating)
+2. [ ] Text-Infrastruktur — Rasterung, Glyphen-Atlas, erste echte
+       Beschriftung (Turmnamen als Bewährungsprobe)
+3. [ ] Die Fassade — typfarbener Verzeichnisinhalt auf Türmen,
+       gestuftes Laden
+4. [~] Fenster-Türme — DER TURM IST DAS PROGRAMM, GELANDET
+       2026-12-09 im Nested-Test, Live-Verifikation ausstehend:
+       vier Außenwände tragen den Inhalt, Geburt auf Turm-
+       Proportionen (800×1700), Dach und Kanten als Wireframe,
+       Schließen per `close`-Kürzel (Super+Q) löst den Turm auf.
+       Offen darin: klickbares Schließen am Turm, der automatische
+       Flug-Lebenszyklus (Phase im Lebenszyklus-Kapitel)
+5. [ ] Die Expansion — Vertiefung in Verzeichnisse mit
+       Kameraführung (das Herz der Vision)
+6. [ ] Kleine Häuser — Nutzungszählung, Pinnen, Entfernen
+
+Der technische Grund ist bereits gelegt: echte Clients auf
+3D-Quads unter perspektivischer Kamera, Straßen-Layout, Vulkan-
+Spatial-Pipeline (96-Byte-Push-Block), Ray-Pick-Projektion,
+Kameraflug per Scroll/Drag/Touch/Tasten, das Props-System, durch
+das Provider Geometrie schieben, der City-Watcher mit seinen
+`city/`-Türmen aus /proc/mounts-Wahrheit, der `zoomed`-Zustand,
+auf dem der Lebenszyklus aufbaut. Chrome bleibt 2D-HUD —
+Panels, Menüs, IME, Cursor.
 
 ## Als Nächstes
 

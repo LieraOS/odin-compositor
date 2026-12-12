@@ -55,6 +55,15 @@ pub struct HwCursor {
     gen: u64,
     /// The CRTC is showing our cursor right now.
     shown: bool,
+    /// What the last successful move ioctl was keyed on:
+    /// (x, y, flips submitted so far). NVIDIA's cursor ioctls
+    /// ride an atomic commit that can block the caller for a
+    /// vblank — repeating an identical move every tick and sweep
+    /// parked the whole event loop inside the driver. A move only
+    /// runs when the position changed, a flip landed since (flips
+    /// may disturb the plane), or a modeset/hide/upload cleared
+    /// this key.
+    last_move: Option<(i32, i32, u64)>,
 }
 
 impl HwCursor {
@@ -77,7 +86,15 @@ impl HwCursor {
             dead: disabled,
             gen: 0,
             shown: false,
+            last_move: None,
         }
+    }
+
+    /// Forget the cached move key — the next sync repositions the
+    /// cursor unconditionally. Called whenever the plane's state
+    /// may no longer match what was last programmed.
+    pub(crate) fn invalidate_move(&mut self) {
+        self.last_move = None;
     }
 }
 
@@ -169,6 +186,15 @@ pub(crate) fn move_if_active(
     if lx < 0 || lx >= mw || ly < 0 || ly >= mh {
         return;
     }
+    if comp.cursor_hidden.is_some() && comp.cursor_img.is_none() {
+        return;
+    }
+    // Same position as the last programmed move — the ioctl rides
+    // an atomic commit on NVIDIA and can block the event loop, so
+    // an unchanged spot costs nothing.
+    if hwc.last_move.is_some_and(|(x, y, _)| (x, y) == (lx, ly)) {
+        return;
+    }
     #[allow(deprecated)]
     if let Err(err) = card.move_cursor(crtc, (lx, ly)) {
         if err.raw_os_error() != Some(libc::EACCES) {
@@ -184,6 +210,9 @@ pub(crate) fn move_if_active(
             comp.damage.push((origin.0, origin.1, mw, mh));
             comp.dirty = true;
         }
+    } else {
+        let flips = hwc.last_move.map_or(0, |(_, _, f)| f);
+        hwc.last_move = Some((lx, ly, flips));
     }
 }
 
@@ -201,7 +230,8 @@ impl Output {
         let (mw, mh) = (mw as i32, mh as i32);
         let lx = comp.ptr_pos.0 as i32 - self.origin.0;
         let ly = comp.ptr_pos.1 as i32 - self.origin.1;
-        if lx < 0 || lx >= mw || ly < 0 || ly >= mh {
+        let hidden = comp.cursor_hidden.is_some() && comp.cursor_img.is_none();
+        if hidden || lx < 0 || lx >= mw || ly < 0 || ly >= mh {
             // Pointer lives on another output — hide rather than
             // park a stale image at the edge.
             if self.hwcursor.shown {
@@ -211,6 +241,7 @@ impl Output {
                     .set_cursor2::<drm::control::dumbbuffer::DumbBuffer>(self.crtc, None, (0, 0));
                 self.hwcursor.shown = false;
             }
+            self.hwcursor.last_move = None;
             return;
         }
         if !self.ensure_cursor_buf() {
@@ -227,13 +258,18 @@ impl Output {
                 return;
             }
             self.hwcursor.gen = comp.cursor_gen;
+            self.hwcursor.last_move = None;
         }
-        #[allow(deprecated)]
-        if let Err(err) = self.card.move_cursor(self.crtc, (lx, ly)) {
-            if err.raw_os_error() != Some(libc::EACCES) {
-                self.cursor_plane_dead(comp);
+        let key = (lx, ly, self.flip_submitted);
+        if self.hwcursor.last_move != Some(key) {
+            #[allow(deprecated)]
+            if let Err(err) = self.card.move_cursor(self.crtc, (lx, ly)) {
+                if err.raw_os_error() != Some(libc::EACCES) {
+                    self.cursor_plane_dead(comp);
+                }
+                return;
             }
-            return;
+            self.hwcursor.last_move = Some(key);
         }
         self.hwcursor.shown = true;
         if !self.hwcursor.active {
@@ -255,6 +291,7 @@ impl Output {
     fn cursor_plane_dead(&mut self, comp: &mut CompState) {
         self.hwcursor.dead = true;
         self.hwcursor.active = false;
+        self.hwcursor.last_move = None;
         comp.hw_cursor.remove(&self.name);
         comp.sw_cursor = true;
         // Back to composited pixels — the output needs a frame

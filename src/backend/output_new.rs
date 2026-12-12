@@ -129,6 +129,12 @@ impl Output {
         // drivers without it (nvidia blob) get None and the
         // feature stays refused end-to-end.
         let vrr_prop = super::drm::probe_atomic(&card, &conn, crtc, conn_name);
+        // Nonblocking atomic commits — probe once here; a driver
+        // without the full property set keeps the legacy ioctls.
+        let atomic = super::atomic::probe(&card, conn.handle(), crtc, &mode);
+        if atomic.is_some() {
+            tracing::info!(conn = conn_name, "atomic commit path active — nonblocking flips");
+        }
         Ok(Self {
             card,
             conn,
@@ -163,9 +169,11 @@ impl Output {
             scanout_share: None,
             flipped_parity: None,
             scanout_mismatch: 0,
+            atomic,
             direct_fbs: Vec::new(),
             direct_buf: None,
             direct_dead: false,
+            direct_flip_fails: 0,
             stats: super::output_stats::OutputStats::new(),
             dump_done: 0,
             vrr_prop,

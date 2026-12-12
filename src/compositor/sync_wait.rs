@@ -80,6 +80,7 @@ impl CompState {
             }
             match (buf, acq) {
                 (Some(Some(b)), Some(a)) => {
+                    self.stat_sync_explicit += 1;
                     if a.signaled() {
                         return (Some(Some(b)), rel);
                     }
@@ -107,6 +108,9 @@ impl CompState {
             // kernel fence attached to the dma fd must signal before
             // we sample. POLLIN = read-side (exclusive fence done).
             if let Some(Some(buf)) = buf {
+                if buf.data::<BufInfo>().is_some_and(|bi| bi.dma.is_some()) {
+                    self.stat_sync_implicit += 1;
+                }
                 let dma_ready = buf
                     .data::<BufInfo>()
                     .and_then(|bi| bi.dma.as_ref())
@@ -120,6 +124,7 @@ impl CompState {
                 if dma_ready {
                     return (Some(Some(buf)), None);
                 }
+                self.stat_sync_stashed += 1;
                 self.stash_push(
                     surf,
                     data,
@@ -183,6 +188,12 @@ impl CompState {
         let (sx, sy) = *data.offset.lock().unwrap();
         self.damage.push((dx as i32 + sx, dy as i32 + sy, w, h));
         self.dirty = true;
+        // The commit that carried this buffer never ran the
+        // map-path pick — its attach was held back here. A
+        // first frame must map the window exactly as a
+        // pass-through commit would, or a static window
+        // owns pixels while never joining the order.
+        self.role_pick(surf, data);
     }
 
     /// Once per frame tick: check every stashed attach. A

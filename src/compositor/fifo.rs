@@ -223,5 +223,9 @@ impl CompState {
         let (sx, sy) = *data.offset.lock().unwrap();
         self.damage.push((dx as i32 + sx, dy as i32 + sy, w, h));
         self.dirty = true;
+        // Same deferred-landing discipline as the sync-fence
+        // stash — a pacing-held first frame must still map
+        // its window once it lands.
+        self.role_pick(surf, data);
     }
 }

@@ -41,8 +41,10 @@ fn main() {
     // land in the persistent log, never die silently.
     if let Err(err) = run() {
         tracing::error!(?err, "odin fatal error");
+        log::flush();
         std::process::exit(1);
     }
+    log::flush();
 }
 
 fn run() -> Result<()> {
@@ -159,13 +161,6 @@ fn run() -> Result<()> {
         );
     }
 
-    // Input must initialise while `session` is still local —
-    // afterwards it moves into the loop-owned state.
-    info!("init: libinput...");
-    let input = backend::input::init(&mut session)
-        .context("libinput init — without this the keyboard is dead")?;
-    info!("init: libinput ok");
-
     // The compositor server runs on the udev path too — same code
     // the nested backend drives, here over real fds.
     info!("init: compositor server...");
@@ -177,21 +172,6 @@ fn run() -> Result<()> {
     // just runs without it; policy/spatial ops queue into the
     // frame tick.
     comp.settings_bus = dbus::spawn();
-
-    // GPU modifier probe BEFORE Xwayland spawns — the dmabuf
-    // global must advertise the real sampled-modifier list at
-    // first bind, or XWayland's DRI3 path falls back to
-    // software (pixman) rendering for every X client.
-    for c in scan.connectors.iter().filter(|c| c.connected) {
-        if let Ok(fd) = session.open_device(&c.card) {
-            use std::os::fd::AsRawFd;
-            let mods = renderer::vulkan::context::VkContext::probe_modifiers(fd.as_raw_fd());
-            if !mods.is_empty() {
-                info!(card = %c.card.display(), count = mods.len(), "dma modifiers probed");
-                break;
-            }
-        }
-    }
 
     // XWayland — Xwayland is a normal wayland client on our
     // socket plus an X11 window-manager peer we play over x11rb.
@@ -210,8 +190,21 @@ fn run() -> Result<()> {
     // Session identity into the dbus/systemd activation
     // environments — without it, dbus-activated clients
     // (portals, session components) can't find the display
-    // and stall on activation timeouts.
-    session_env::publish(spawn::socket_name(), comp.x_display);
+    // and stall on activation timeouts. This must land BEFORE
+    // the session spawn below: the desktop's components fire
+    // as systemd autostart units within milliseconds and inherit
+    // exactly this environment — a later publish is a publish
+    // too late, and the session comes up empty. The guard keeps
+    // parallel instances out: a compositor that finds ANOTHER
+    // live compositor socket in the runtime directory is a test
+    // or accident, not the session — it must never clobber the
+    // running session's environment with its own ephemeral
+    // socket (the gnome-terminal-server "cannot open display"
+    // failure mode). Fresh boots know no other live socket, so
+    // the real session publishes exactly as it always did.
+    if !session_env::parallel_session_alive() {
+        session_env::publish(spawn::socket_name(), comp.x_display);
+    }
 
     // Autostart — the compositor socket is listening now, so
     // session scripts (`odin -S <session-command>`) and
@@ -232,6 +225,17 @@ fn run() -> Result<()> {
     // ends the compositor (the wlroots/labwc -S convention the
     // ragnar wrapper relies on for logout).
     comp.session_leaders = spawn::run_autostart(&session_cmd, comp.x_display);
+
+    // Input must initialise while `session` is still local —
+    // afterwards it moves into the loop-owned state. Deliberately
+    // AFTER the session spawn: the libinput udev sweep costs
+    // hundreds of milliseconds that the desktop's own startup
+    // chain puts to use in parallel — nothing in the spawn path
+    // touches input.
+    info!("init: libinput...");
+    let input = backend::input::init(&mut session)
+        .context("libinput init — without this the keyboard is dead")?;
+    info!("init: libinput ok");
 
     // The pointer may roam the union of all output rects — the
     // layout's bounding box, not a single monitor. The layout

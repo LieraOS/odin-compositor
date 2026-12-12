@@ -187,33 +187,6 @@ impl VkContext {
     /// the dmabuf global advertises real GPU modifiers at first
     /// bind. Instance + physical device only, ~ms-cost; errors
     /// yield an empty list (LINEAR-only advertisement).
-    pub fn probe_modifiers(card_fd: RawFd) -> Vec<u64> {
-        let mods = (|| {
-            let (entry, instance, physical) = open_instance(card_fd).ok()?;
-            let dev_sup = unsafe {
-                instance
-                    .enumerate_device_extension_properties(physical)
-                    .ok()?
-            };
-            let has_mod = dev_sup.iter().any(|p| {
-                let n = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
-                n == EXT_IMAGE_DRM_FORMAT_MODIFIER
-            });
-            let mods = if has_mod {
-                Self::sampled_modifiers(&instance, physical)
-            } else {
-                Vec::new()
-            };
-            unsafe { instance.destroy_instance(None) };
-            drop(entry);
-            Some(mods)
-        })()
-        .unwrap_or_default();
-        if !mods.is_empty() {
-            crate::compositor::dmabuf::set_advertised_modifiers(mods.clone());
-        }
-        mods
-    }
 
     pub fn new(card_fd: RawFd) -> Result<Self> {
         let (entry, instance, physical) = open_instance(card_fd)?;

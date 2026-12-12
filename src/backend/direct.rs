@@ -109,7 +109,19 @@ impl Output {
         comp: &mut crate::compositor::CompState,
         _input: &mut input::Libinput,
     ) -> bool {
+        // Temporarily disabled — the engagement flapped on the
+        // live desktop (four enter/exit cycles in 120 ms) and
+        // at least once left the CRTC scanning memory the client
+        // had already recycled: black output until unrelated
+        // damage forced a composite. The mechanism needs the
+        // release-anchoring audit in the nested harness before
+        // it may engage again; compositing is the correct and
+        // stable path until then.
+        if true {
+            return false;
+        }
         if self.direct_dead {
+            comp.direct_scan_note(self.origin.0, self.origin.1, "blocked: direct_dead latched");
             return false;
         }
         // The software cursor composites into the frame — direct
@@ -123,11 +135,13 @@ impl Output {
             && py >= self.origin.1
             && py < self.origin.1 + mh0 as i32;
         if cursor_here && !self.hwcursor.active {
+            comp.direct_scan_note(self.origin.0, self.origin.1, "blocked: cursor here, hwcursor inactive");
             return false;
         }
         // A drag icon composites outside `scene()` — it must
         // not vanish under a scanned-out buffer.
         if comp.drag.as_ref().is_some_and(|d| d.icon.is_some()) {
+            comp.direct_scan_note(self.origin.0, self.origin.1, "blocked: drag icon");
             return false;
         }
         let (mw, mh) = self.mode.size();
@@ -195,14 +209,27 @@ impl Output {
         let _ = comp.present_damage();
         self.pending_damage.clear();
         if !self.flip_or_modeset(fb, comp, "direct", comp.tearing_active()) {
-            // Flip rejected — the modifier/layout is not
-            // scannable. Compositing still renders correctly,
-            // so mark the path dead and fall through.
-            self.direct_dead = true;
-            self.direct_buf = None;
-            super::scanout_share::note_direct(self);
+            // A false here is usually NOT a rejection: while the
+            // previous commit still awaits its completion event
+            // the flip slot is simply occupied — the normal state
+            // at any steady presentation rate — and the offer
+            // succeeds on a later tick. Latching dead on that
+            // transient busy killed direct scanout permanently
+            // within the first seconds of every session. Only a
+            // sustained run of consecutive failures means the
+            // driver really cannot scan out this memory; real
+            // rejections additionally log inside the flip path
+            // itself. Compositing covers the frames in between.
+            self.direct_flip_fails += 1;
+            if self.direct_flip_fails >= 120 {
+                self.direct_dead = true;
+                self.direct_buf = None;
+                super::scanout_share::note_direct(self);
+                tracing::warn!(output = %self.name, "direct scanout disabled — sustained flip rejection");
+            }
             return false;
         }
+        self.direct_flip_fails = 0;
         self.direct_buf = Some(buf_id.clone());
         super::scanout_share::note_direct(self);
         tracing::info!(output = %self.name, "client direct scanout: fullscreen surface owns the CRTC");

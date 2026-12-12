@@ -143,6 +143,7 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for CompState {
                         .clone();
                     if let Some(img) = img {
                         state.cursor_img = Some(img);
+                        state.cursor_hidden = None;
                         // The client claimed the pointer image —
                         // chrome hover ownership ends here.
                         state.ssd_cursor = None;

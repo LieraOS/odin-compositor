@@ -82,7 +82,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                 // is presented. Per-surface queues keep pacing
                 // honest per client.
                 let cb = init.init::<wl_callback::WlCallback, ()>(callback, ());
-                data.frames.lock().unwrap().push(cb);
+                data.frames.lock().unwrap().push((cb, super::now_ms()));
             }
             wl_surface::Request::Destroy => {
                 state.damage_everything();
@@ -158,6 +158,19 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                     state.cursor_surf = None;
                     state.cursor_gen += 1;
                 }
+                // A dying grab anchor ends the implicit grab —
+                // the is_alive filter in the dispatch paths is
+                // the second line of defence, but the state must
+                // not carry dead references any longer than the
+                // death itself.
+                if state
+                    .btn_grab
+                    .as_ref()
+                    .map(|s| s.id() == surf.id())
+                    .unwrap_or(false)
+                {
+                    state.btn_grab = None;
+                }
                 // A vacated tile is reclaimed by the survivors.
                 state.apply_layout();
             }
@@ -177,15 +190,23 @@ impl CompState {
         surf: &wl_surface::WlSurface,
         data: &SurfaceData,
     ) {
-        // Backpressure first — a client flooding commits faster
-        // than any display can present gets struck, then killed;
-        // note_commit returns true when this commit's client was
-        // just disconnected and the surface must not be touched.
-        if state.note_commit(surf) {
-            return;
+        // Commit-rate accounting first — diagnostics only,
+        // the client is never disconnected for flooding.
+        state.note_commit(surf);
+        // A commit on an already-mapped window that no output
+        // shows (minimized, other workspace, off-screen) changes
+        // no presented pixel: it must neither mark the scene
+        // dirty nor push damage, or its client drives the render
+        // loop forever for an image nobody sees. The buffer swap,
+        // texture bookkeeping and callbacks below still run.
+        let hidden = data.mapped.load(std::sync::atomic::Ordering::SeqCst)
+            && !state.commit_visible_anywhere(surf);
+        // Any visible commit changes the scene — mark for render.
+        if hidden {
+            state.stat_hidden_commits += 1;
+        } else {
+            state.dirty = true;
         }
-        // Any commit changes the scene — mark for render.
-        state.dirty = true;
         // Committed content version — GPU texture caches
         // re-upload buffers rewritten under the same id.
         data.commit_gen
@@ -198,6 +219,18 @@ impl CompState {
             .is_some_and(|s| s.id() == surf.id())
         {
             state.cursor_gen += 1;
+            // The cursor surface's own rect is meaningless in
+            // scene space — its pixels appear at the pointer.
+            // Outputs without a cursor plane composite it into
+            // the frame, so the pointer area needs damage or
+            // the software cursor shows the stale image.
+            let sw_out = state
+                .output_under_ptr()
+                .is_some_and(|n| !state.hw_cursor.contains(&n));
+            if sw_out {
+                let (px, py) = (state.ptr_pos.0 as i32, state.ptr_pos.1 as i32);
+                state.damage.push((px - 64, py - 64, 128, 128));
+            }
         }
         // Only a pending attach replaces the shown buffer;
         // commits without attach keep it (damage-only).
@@ -422,31 +455,18 @@ impl CompState {
         // parent's position, toplevels from their own.
         let (dx, dy) = state.local_origin(surf);
         let (sx, sy) = *data.offset.lock().unwrap();
-        for (x, y, w, h) in dmg {
-            state
-                .damage
-                .push((dx as i32 + sx + x, dy as i32 + sy + y, w, h));
+        if !hidden {
+            for (x, y, w, h) in dmg {
+                state
+                    .damage
+                    .push((dx as i32 + sx + x, dy as i32 + sy + y, w, h));
+            }
         }
-        let shown = data.shown_buf.lock().unwrap().is_some();
-        let cursor = data.is_cursor.load(std::sync::atomic::Ordering::SeqCst);
-        let is_popup = state.popups.iter().any(|p| p.surf.id() == surf.id());
-        if shown && state.layer_index(surf).is_some() {
-            // Layer surfaces map through their own
-            // configure/ack handshake — never through the
-            // toplevel cascade.
-            state.commit_layer(surf);
-        } else if shown && state.xwin_or(surf) {
-            // X11 override-redirect: floats at its X11
-            // geometry, never joins order or tiling.
-            state.map_xpopup(surf);
-        } else if shown && !cursor && !is_popup && Self::has_window_role(data) {
-            state.map_window(surf);
-        } else if shown {
-            // Aux surface (cursor image, drag icon, …) —
-            // has content but no window role; it never
-            // joins the order, hit-testing or focus.
-            data.mapped.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        // The role-path pick — shared with the deferred
+        // landings (sync-fence stash, fifo/commit-timing
+        // stash); see role_pick.rs for why one copy must
+        // serve all three.
+        state.role_pick(surf, data);
         // The surface's own subsurface state (set_position /
         // place_*) is double-buffered — applies with the commit.
         state.sub_apply_state(surf);

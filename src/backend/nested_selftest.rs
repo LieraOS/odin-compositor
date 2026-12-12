@@ -17,6 +17,12 @@ pub fn tick(tick: u64, comp: &mut Option<CompState>, frame: *mut u8, w: u32, h: 
     if std::env::var("ODIN_NESTED_TEST").as_deref() == Ok("xev") {
         return xev_tick(tick, comp);
     }
+    if std::env::var("ODIN_NESTED_TEST").as_deref() == Ok("subvideo") {
+        return subvideo_tick(tick, comp);
+    }
+    if std::env::var("ODIN_NESTED_TEST").as_deref() == Ok("csdedge") {
+        return csdedge_tick(tick, comp);
+    }
     match tick {
         40 => crate::spawn::run_binding("spawn weston-terminal", None),
         120 => crate::spawn::run_binding("spawn weston-terminal", None),
@@ -209,9 +215,55 @@ pub fn tick(tick: u64, comp: &mut Option<CompState>, frame: *mut u8, w: u32, h: 
                 c.damage_everything();
             }
         }
-        640 => {
+        // City-born windows — started while the pointer is over
+        // the spatial output, they are citizens of the city and
+        // must stand as towers in the dump below, while the flat
+        // windows from earlier legs must NOT appear in it.
+        640 => crate::spawn::run_binding("spawn weston-terminal", None),
+        650 => crate::spawn::run_binding("spawn weston-terminal", None),
+        700 => {
+            if let Some(c) = comp.as_mut() {
+                c.spatial.eye = [0.0, 900.0, 4200.0];
+                c.spatial.pitch = -0.12;
+                c.damage_everything();
+            }
+        }
+        720 => {
             dump_ppm(frame, w, h, "nested-test-spatial.ppm");
-            info!("nested self-test: spatial frame dumped — exiting");
+            info!("nested self-test: spatial frame dumped");
+        }
+        // Leave the city again — its citizens must wait unseen:
+        // the flat dump below must NOT contain the two towers'
+        // terminals the city was born with.
+        740 => {
+            if let Some(c) = comp.as_mut() {
+                if let Some(out) = c.layout.outputs.get_mut("NESTED-1") {
+                    out.policy = crate::wm::LayoutPolicy::Floating;
+                }
+                c.apply_layout();
+                c.damage_everything();
+            }
+        }
+        770 => {
+            // The leak check — no city citizen may be shown on the
+            // flat output, and the citizens must still exist.
+            if let Some(c) = comp.as_ref() {
+                let (mut citizens, mut leaked) = (0, 0);
+                for s in &c.order {
+                    if let Some(sd) = wayland_server::Resource::data::<crate::compositor::SurfaceData>(s) {
+                        if sd.city.load(std::sync::atomic::Ordering::SeqCst) {
+                            citizens += 1;
+                            if c.surf_shown_on(s, "NESTED-1") || c.geo_shown_on(s, "NESTED-1") {
+                                leaked += 1;
+                            }
+                        }
+                    }
+                }
+                info!("RESULT city citizens={citizens} leaked_onto_flat={leaked}");
+            }
+            dump_ppm(frame, w, h, "nested-test-after-city.ppm");
+            info!("nested self-test: post-city flat frame dumped — exiting");
+            crate::log::flush();
             std::process::exit(0);
         }
         _ => {}
@@ -286,9 +338,92 @@ fn xev_tick(tick: u64, comp: &mut Option<CompState>) {
         }
         460 => {
             info!("xev selftest done — exiting");
+            crate::log::flush();
             std::process::exit(0);
         }
         _ => {}
+    }
+}
+
+/// Subsurface video-pacing test (`ODIN_NESTED_TEST=subvideo`) —
+/// the ONLY client is the Firefox-shaped pacing reproduction
+/// (synced subsurface, child-callback vsync, 3-buffer pool).
+/// Its watchdog prints the RESULT line after 9 s; the harness
+/// just leaves the compositor undisturbed so the frame pacing
+/// runs or wedges exactly like it does for a real user — no
+/// injected input, the idle desktop scenario.
+fn subvideo_tick(tick: u64, comp: &mut Option<CompState>) {
+    // Nested ticks track FRAMES, not seconds — headless weston
+    // repaints unthrottled, so a tick count is meaningless as a
+    // wall-clock deadline. The client watchdog needs ~9.5 s;
+    // measure real time from the spawn tick.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    match tick {
+        60 => {
+            crate::spawn::run_binding("spawn target/debug/examples/subvideo_proto_test", None);
+            START.set(std::time::Instant::now()).ok();
+        }
+        _ => {}
+    }
+    if let Some(t0) = START.get() {
+        if t0.elapsed().as_secs() >= 11 {
+            info!("subvideo selftest done — exiting");
+            crate::log::flush();
+            std::process::exit(0);
+        }
+    }
+    let _ = comp;
+}
+
+/// CSD edge-coordinate test (`ODIN_NESTED_TEST=csdedge`) — the
+/// only client is a shadowed CSD toplevel (buffer 700x500,
+/// geometry inset 30/25). The harness parks the pointer on known
+/// buffer-local spots in every shadow band and corner; the
+/// client prints what it received, and the expected values are
+/// logged here so any edge that disagrees is visible at once.
+fn csdedge_tick(tick: u64, comp: &mut Option<CompState>) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Buffer-local probe spots — names match the report order.
+    const PROBES: [(&str, i32, i32); 7] = [
+        ("left-shadow", 5, 250),
+        ("right-shadow", 695, 250),
+        ("top-shadow", 350, 5),
+        ("bottom-shadow", 350, 495),
+        ("top-left", 5, 5),
+        ("bottom-right", 695, 495),
+        ("center", 350, 250),
+    ];
+    if tick == 60 {
+        crate::spawn::run_binding("spawn target/debug/examples/csd_edge_proto_test", None);
+        START.set(std::time::Instant::now()).ok();
+    }
+    if let Some(t0) = START.get() {
+        if t0.elapsed().as_secs() >= 10 {
+            info!("csdedge selftest done — exiting");
+            crate::log::flush();
+            std::process::exit(0);
+        }
+    }
+    let Some(c) = comp.as_mut() else { return };
+    if tick == 300 {
+        info!("RESULT cursorhide hidden={}", c.cursor_hidden.is_some());
+    }
+    if tick >= 150 && (tick - 150) % 15 == 0 {
+        let i = ((tick - 150) / 15) as usize;
+        if i < PROBES.len() {
+            let origin = c.order.iter().rev().find_map(|s| {
+                let sd = wayland_server::Resource::data::<crate::compositor::SurfaceData>(s)?;
+                let (px, py) = *sd.pos.lock().unwrap();
+                let (gx, gy, _, _) = *sd.win_geom.lock().unwrap();
+                Some((px - gx, py - gy))
+            });
+            if let Some((ox, oy)) = origin {
+                let (name, lx, ly) = PROBES[i];
+                info!("csdedge probe {name}: expect=({lx},{ly}) global=({},{})", ox + lx, oy + ly);
+                c.ptr_motion((ox + lx) as f64, (oy + ly) as f64);
+                c.flush_motion();
+            }
+        }
     }
 }
 

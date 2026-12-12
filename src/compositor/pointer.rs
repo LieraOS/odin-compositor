@@ -19,7 +19,24 @@ impl CompState {
     /// objects (foreign ids in enter are a protocol error).
     pub fn ptr_enter(&mut self, x: f64, y: f64) {
         self.prune_dead();
-        let top = self.hit(x, y);
+        let mut top = self.hit(x, y);
+        // xdg_popup grab semantics — while any popup lives, its
+        // owning client holds the pointer: foreign surfaces are
+        // input-transparent for as long as the menu is open.
+        // Positional delivery inside the owning client's own
+        // surfaces is unaffected, which is exactly what menu-bar
+        // hover tracking (File → Edit → View) is built on.
+        if self.popup_grab_active() {
+            if let Some((s, _, _)) = &top {
+                let hit_client = s.client().map(|c| c.id());
+                let owned = self.popups.iter().any(|p| {
+                    p.grabbed && p.surf.client().map(|c| Some(c.id()) == hit_client).unwrap_or(false)
+                });
+                if !owned {
+                    top = None;
+                }
+            }
+        }
         self.ptr_inside = true;
         let changed = match (&self.focus, &top) {
             (Some(a), Some((b, _, _))) => a.id() != b.id(),
@@ -74,6 +91,22 @@ impl CompState {
                 }
             }
             self.focus = top.map(|(s, _, _)| s);
+            // A hidden pointer belongs to the client that hid it —
+            // entering anyone else's surface shows it again.
+            if let Some(hider) = &self.cursor_hidden {
+                let same = self
+                    .focus
+                    .as_ref()
+                    .and_then(|f| f.client())
+                    .is_some_and(|c| c.id() == *hider);
+                if !same {
+                    self.cursor_hidden = None;
+                    self.cursor_gen += 1;
+                    let (px, py) = (x as i32, y as i32);
+                    self.damage.push((px - 64, py - 64, 128, 128));
+                    self.dirty = true;
+                }
+            }
             // Cursor ownership across a focus change — the
             // wlroots/labwc model: the last armed image STAYS
             // until the entered client re-arms via
@@ -102,6 +135,22 @@ impl CompState {
     /// re-evaluates focus and forwards surface-local motion.
     /// Absolute devices (tablets, nested backend) synthesize the
     /// delta for relative-pointer clients from the position jump.
+    /// Absolute-position input for sources without hardware
+    /// deltas of their own (tablets, host-mirrored nested input,
+    /// virtual pointers): the relative channel is synthesized
+    /// from the absolute movement itself, dispatched immediately
+    /// with its frame — never batched, see ptr_rel for the
+    /// overwrite reasoning.
+    pub fn ptr_motion_synth(&mut self, x: f64, y: f64) {
+        let dx = x - self.ptr_pos.0;
+        let dy = y - self.ptr_pos.1;
+        if dx != 0.0 || dy != 0.0 {
+            self.rel_motion(dx, dy, dx, dy);
+            self.frame_focused();
+        }
+        self.ptr_motion(x, y);
+    }
+
     pub fn ptr_motion(&mut self, x: f64, y: f64) {
         self.last_input = std::time::Instant::now();
         // A software cursor rides the composite — the old and new
@@ -118,13 +167,6 @@ impl CompState {
         }
         let dx = x - self.ptr_pos.0;
         let dy = y - self.ptr_pos.1;
-        // Relative deltas accumulate — dispatched once per frame
-        // by flush_motion, keeping the client's view identical
-        // while bounding its event rate to the refresh.
-        self.rel_pending.0 += dx;
-        self.rel_pending.1 += dy;
-        self.rel_pending.2 += dx;
-        self.rel_pending.3 += dy;
         if self.locked() {
             return;
         }
@@ -141,12 +183,27 @@ impl CompState {
         }
         // A spatial orbit grab swallows motion like a window
         // grab — deltas steer the camera, no client sees them.
+        if self.spatial_fly_motion(dx, dy) {
+            return;
+        }
         if self.spatial_orbit_motion(dx, dy) {
             return;
         }
         // Defer the client dispatch — flush_motion folds every
         // raw event of this frame into a single motion.
         self.motion_pending = true;
+    }
+
+    /// wl_pointer.frame to the pointer objects of the focused
+    /// client — the event-group boundary raw-input clients rely
+    /// on when no absolute motion is happening (locked pointer).
+    pub(crate) fn frame_focused(&self) {
+        let Some(surf) = &self.focus else { return };
+        for p in self.pointers.clone() {
+            if p.version() >= 5 && self.client_matches(surf, p.client()) {
+                p.frame();
+            }
+        }
     }
 
     /// Deliver the coalesced pointer state — one enter/motion per
@@ -168,23 +225,48 @@ impl CompState {
                 }
             }
         }
-        let (dx, dy, ux, uy) = std::mem::take(&mut self.rel_pending);
-        if dx != 0.0 || dy != 0.0 || ux != 0.0 || uy != 0.0 {
-            self.rel_motion(dx, dy, ux, uy);
-        }
+        // The relative stream is dispatched at input time — see
+        // ptr_rel / ptr_motion_synth — never batched here: XWayland
+        // overwrites its pending delta per relative event, so any
+        // batching loses motion.
         if !self.motion_pending {
             return;
         }
         self.motion_pending = false;
         let (x, y) = self.ptr_pos;
-        self.ptr_enter(x, y);
-        if let Some(surf) = self.focus.clone() {
-            let (ox, oy) = self.local_origin(&surf);
+        // Implicit grab — a held button anchors the motion stream
+        // to the grab surface: coordinates may leave its bounds
+        // (negative/oversized lx/ly), which is exactly how
+        // toolkits extend rubber-band selections and scrollbar
+        // drags beyond the window edge. No enter/leave fires
+        // while the anchor holds. Exception: while popups live,
+        // positional routing owns the stream (press-drag-release
+        // menu navigation — see ptr_button).
+        let grab = if self.popup_grab_active() {
+            None
+        } else {
+            self.btn_grab.as_ref().filter(|g| g.is_alive()).cloned()
+        };
+        if let Some(g) = grab {
+            let (ox, oy) = self.local_origin(&g);
             for p in self.pointers.clone() {
-                if self.client_matches(&surf, p.client()) {
+                if self.client_matches(&g, p.client()) {
                     p.motion(now_ms(), x - ox, y - oy);
                     if p.version() >= 5 {
                         p.frame();
+                    }
+                }
+            }
+        } else {
+            self.ptr_enter(x, y);
+            if let Some(surf) = self.focus.clone() {
+                let (ox, oy) = self.local_origin(&surf);
+                for p in self.pointers.clone() {
+                    if self.client_matches(&surf, p.client()) {
+                        p.motion(now_ms(), x - ox, y - oy);
+                        if p.version() >= 5 {
+                            p.frame();
+                        }
                     }
                 }
             }
@@ -222,6 +304,9 @@ impl CompState {
             if self.spatial_orbit_release(button) {
                 return;
             }
+            if self.spatial_fly_release(button) {
+                return;
+            }
             if self.grab.is_some() {
                 // Sends the resize's final non-Resizing configure.
                 self.grab_end();
@@ -230,26 +315,37 @@ impl CompState {
         }
         if pressed {
             let (x, y) = self.ptr_pos;
-            // Click outside all popups → dismiss them.
+            // Click outside all GRABBED popups → dismiss them.
+            // Ungrabbed popups (tooltips) are never dismissed
+            // this way — popup_done on an ungrabbed popup is a
+            // protocol violation, and the tooltip owns its own
+            // lifetime anyway.
             let inside_popup = self
                 .hit(x, y)
-                .map(|(s, _, _)| self.popups.iter().any(|p| p.surf.id() == s.id()))
+                .map(|(s, _, _)| self.popups.iter().any(|p| p.grabbed && p.surf.id() == s.id()))
                 .unwrap_or(false);
-            if !inside_popup && !self.popups.is_empty() {
+            if !inside_popup && self.popup_grab_active() {
                 // Popups leave the scene — repaint their
-                // footprints (global = parent pos + rel offset),
+                // footprints with the live buffer size (menus
+                // grow past their creation-time positioner size),
                 // the rest of the frame is untouched.
+                let mut gone = Vec::new();
                 for p in &self.popups {
+                    if !p.grabbed {
+                        continue;
+                    }
                     p.obj.popup_done();
-                    let (px, py) = p
-                        .parent
-                        .data::<SurfaceData>()
-                        .map(|sd| *sd.pos.lock().unwrap())
-                        .unwrap_or((0, 0));
-                    self.damage
-                        .push((px + p.rel.0, py + p.rel.1, p.size.0, p.size.1));
+                    let (px, py) = self.popup_abs(p);
+                    let (bw, bh) = p
+                        .surf
+                        .data::<super::SurfaceData>()
+                        .map(|sd| self.surf_size(sd))
+                        .unwrap_or(p.size);
+                    self.damage.push((px, py, bw, bh));
+                    gone.push(p.obj.id());
                 }
-                self.popups.clear();
+                self.popups
+                    .retain(|p| !gone.iter().any(|g| *g == p.obj.id()));
             }
             // Compositor chrome first — an SSD titlebar/border
             // click belongs to the compositor's frame, never to
@@ -261,6 +357,12 @@ impl CompState {
             // the click becomes a PropActivated bus signal, never
             // a client event or a camera grab.
             if self.spatial_prop_press(button, x, y) {
+                return;
+            }
+            // Empty scene space claims the right button for
+            // swipe-flight — inside the city the camera owns
+            // this gesture, never the desktop menu.
+            if self.spatial_fly_press(button, x, y) {
                 return;
             }
             // Empty scene space claims the left button for the
@@ -327,7 +429,31 @@ impl CompState {
                 }
             }
         }
-        if let Some(surf) = self.focus.clone() {
+        // The implicit grab decides the target, not the
+        // pointer position: whatever surface took the first
+        // press of this held sequence owns every button event
+        // until the last release — the press itself anchors
+        // the grab here at dispatch time.
+        if pressed && self.ptr_down == 1 && self.btn_grab.is_none() {
+            self.btn_grab = self.focus.clone();
+        }
+        // Popup grabs OUTRANK the implicit grab — this is the
+        // press-drag-release menu navigation case: the press on
+        // the menubar anchors the implicit grab, but once the
+        // menu is open the popup client owns events positionally,
+        // so the release over a menu item reaches the item, not
+        // the menubar. Without this override, anchored delivery
+        // would strand every item activation on the wrong surface.
+        let target = if self.popup_grab_active() {
+            self.focus.clone()
+        } else {
+            self.btn_grab
+                .as_ref()
+                .filter(|g| g.is_alive())
+                .cloned()
+                .or_else(|| self.focus.clone())
+        };
+        if let Some(surf) = target {
             let serial = self.next_serial_pub();
             let st = if pressed {
                 wl_pointer::ButtonState::Pressed
@@ -342,6 +468,14 @@ impl CompState {
                     }
                 }
             }
+        }
+        // The final release ends the implicit grab — and the
+        // pointer focus snaps back to reality: the surface now
+        // under the pointer may differ entirely from the grab
+        // owner, and its enter must not wait for the next move.
+        if !pressed && self.ptr_down == 0 && self.btn_grab.take().is_some() {
+            let (x, y) = self.ptr_pos;
+            self.ptr_enter(x, y);
         }
     }
 

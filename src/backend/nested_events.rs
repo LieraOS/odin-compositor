@@ -30,7 +30,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Nested {
                 ..
             } => {
                 if let Some(c) = comp {
-                    c.ptr_motion(surface_x, surface_y);
+                    c.ptr_motion_synth(surface_x, surface_y);
                 }
             }
             wl_pointer::Event::Motion {
@@ -39,7 +39,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Nested {
                 ..
             } => {
                 if let Some(c) = comp {
-                    c.ptr_motion(surface_x, surface_y);
+                    c.ptr_motion_synth(surface_x, surface_y);
                 }
             }
             wl_pointer::Event::Button {

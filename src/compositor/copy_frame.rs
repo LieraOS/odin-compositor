@@ -77,7 +77,28 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, CapFrameData> for CompState {
                 }
                 // Same core as zwlr_screencopy: opaque black under
                 // the composite — a screenshot expects a backdrop.
-                if info.stride == w * 4 {
+                // The scanned frame itself is the correct
+                // capture content — dmabuf-backed clients only
+                // exist there; the CPU composite fallback below
+                // is structurally blind to them. Output-local
+                // origin for an output capture is always (0,0).
+                let scanned = if let super::copy_capture::CapSrc::Output(name) = &data.src {
+                    crate::scanout::read(&state.scanout_share, name, 0, 0, w, h)
+                } else {
+                    None
+                };
+                if let Some(px) = scanned {
+                    let dst = unsafe { map.ptr.add(info.offset as usize) };
+                    for row in 0..h as usize {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                px.as_ptr().add(row * (w * 4) as usize),
+                                dst.add(row * info.stride as usize),
+                                (w * 4) as usize,
+                            );
+                        }
+                    }
+                } else if info.stride == w * 4 {
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(
                             map.ptr.add(info.offset as usize),

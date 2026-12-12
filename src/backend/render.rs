@@ -175,6 +175,13 @@ pub struct Output {
     /// Consecutive scanout-invariant violation count — drives the
     /// throttled race warning in frame().
     pub(crate) scanout_mismatch: u32,
+    /// Atomic-KMS commit state — property handles, mode blob and
+    /// the primary plane, discovered once at output setup. `Some`
+    /// means presents go out as nonblocking atomic commits and the
+    /// legacy flip/modeset ioctls never run on this output; a
+    /// commit-time failure drops this back to None once and the
+    /// legacy path owns the output from then on.
+    pub(crate) atomic: Option<super::atomic::AtomicKms>,
     /// Client dmabufs imported as scanout framebuffers — the
     /// direct-scanout path flips a lone fullscreen surface's own
     /// buffer straight to the CRTC, keyed by wl_buffer id.
@@ -187,6 +194,12 @@ pub struct Output {
     /// stops the import/flip probe from spamming ioctls every
     /// frame after the first rejection.
     pub(crate) direct_dead: bool,
+    /// Consecutive direct-scanout flip rejections — a transient
+    /// busy flip slot (the previous commit still awaiting its
+    /// completion event) must NOT latch `direct_dead`; only a
+    /// sustained run of failures means the driver really cannot
+    /// scan out client memory. Reset on every successful flip.
+    pub(crate) direct_flip_fails: u32,
     /// Last frame-dump generation this output wrote — compared
     /// against CompState::dump_seq so each dump-frame keypress
     /// yields exactly one file per output, whichever order the

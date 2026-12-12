@@ -28,7 +28,7 @@ use crate::compositor::shm::DmaRef;
 use anyhow::Result;
 use ash::vk;
 use std::collections::{HashMap, HashSet};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::mpsc;
 use std::thread;
 use wayland_server::backend::ObjectId;
@@ -41,6 +41,7 @@ use wayland_server::backend::ObjectId;
 /// not hit a stale import).
 struct ImportReq {
     buf_id: ObjectId,
+    ino: u64,
     fd: OwnedFd,
     offset: u64,
     stride: u32,
@@ -64,6 +65,7 @@ unsafe impl Send for SendTex {}
 /// specific as the old synchronous one was.
 struct ImportDone {
     buf_id: ObjectId,
+    ino: u64,
     modifier: u64,
     w: u32,
     h: u32,
@@ -112,6 +114,7 @@ impl ImportWorker {
                 );
                 let done = ImportDone {
                     buf_id: req.buf_id,
+                    ino: req.ino,
                     modifier: req.modifier,
                     w: req.w,
                     h: req.h,
@@ -148,8 +151,20 @@ impl ImportWorker {
             Ok(f) => f,
             Err(_) => return,
         };
+        // dma-buf identity is the inode behind the fd — cheap
+        // here (once per import) and the only collision-proof
+        // key userspace gets for dmabuf memory.
+        let ino = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(dma.fd.as_raw_fd(), &mut st) == 0 {
+                st.st_ino
+            } else {
+                0
+            }
+        };
         let req = ImportReq {
             buf_id: buf_id.clone(),
+            ino,
             fd,
             offset: dma.offset,
             stride: dma.stride,
@@ -201,7 +216,14 @@ impl ImportWorker {
                     // When an older import for the id exists it
                     // retires exactly like the synchronous path
                     // did: deferred, never mid-flight.
-                    if let Some(old) = imp.insert(done.buf_id.clone(), ImpTex { tex }) {
+                    if let Some(old) = imp.insert(
+                        done.buf_id.clone(),
+                        ImpTex {
+                            tex,
+                            ino: done.ino,
+                            last_seq: frame_seq,
+                        },
+                    ) {
                         imp_retire.push((old.tex, frame_seq));
                     }
                 }

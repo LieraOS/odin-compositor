@@ -171,8 +171,9 @@ pub fn load() -> Config {
             let mut defaults = "C-A-t = spawn weston-terminal\n\
                             C-A-c = spawn weston-clickdot\n\
                             A-Tab = cycle-focus\n\
-                            C-A-Space = toggle-layout\
-                            C-Escape = zoom-spatial\
+                            C-A-Space = toggle-layout\n\
+                            C-Escape = zoom-spatial\n\
+                            W-q = close\n\
                             C-A-d = dump-frame\n\
                             C-A-q = quit\n\
                             C-A-Backspace = quit\n"

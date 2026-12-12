@@ -103,6 +103,20 @@ linken Output, Floating auf dem rechten](docs/screenshot.png)
 cargo build --release
 ```
 
+### 1b. Oder das .deb-Paket bauen
+
+```sh
+./build-deb.sh
+sudo dpkg -i ~/odin-compositor_*_amd64.deb
+```
+
+Das Paket trägt den vollständigen Session-Dateisatz —
+Compositor-Binary, Session-Launcher, Desktop-Eintrag,
+Portal-Backend-Map. Niemals ein abgespecktes Paket von Hand
+zusammenstellen: dpkg entfernt Dateien, die bei einem Upgrade
+aus der Liste verschwinden — das deinstalliert den
+Session-Launcher und bricht den Login.
+
 ### 2. Session-Dateien installieren
 
 ```sh
@@ -191,6 +205,7 @@ auftauchen:
 |--------|---------|
 | `spawn <Kommando>` | Client starten (erbt `WAYLAND_DISPLAY`, plus `DISPLAY`, sobald Xwayland läuft) |
 | `cycle-focus` | Tastaturfokus durch die Fenster rotieren |
+| `close` | Fokussiertes Fenster zum Schließen auffordern (Standard `Super+Q`; in der City verschwindet sein Turm) |
 | `toggle-layout` | Output unter dem Pointer zwischen Floating und Tiling umschalten |
 | `ws-<n>` | Fokussierten Output auf Workspace `n` schalten (1–9) |
 | `mv-<n>` | Fokussiertes Fenster auf Workspace `n` schicken (1–9) |
@@ -221,6 +236,7 @@ busctl --user call org.liera.Odin /org/liera/Odin \
 |---------|---------|
 | Scroll auf leerem Szenenraum | Entlang der Blickachse fliegen (horizontales Scrollen strafed) |
 | Links-Drag auf leerem Szenenraum | Kamera orbitieren — die Welt folgt dem Pointer |
+| Rechts-Drag auf leerem Szenenraum | Swipe-Flug durch die Stadt — nach unten ziehen fliegt vorwärts, seitwärts strafed (`camera.swipe` stimmt die Rate). In der Stadt gehört die rechte Taste der Kamera: Das Desktop-Kontextmenü existiert dort nicht |
 | Zwei Finger (Touchscreen) | Pinch fliegt, Mittelpunkts-Drag orbitiert |
 | `W` + Pfeile / `BildUp`/`BildDn` | Tastatur-Fallback: fliegen/drehen/steigen |
 | Klick / Tap auf ein Billboard | Fenster fokussieren; Tastenanschläge erreichen den Client |
@@ -229,6 +245,20 @@ Die Besitzregel: Billboards, Panels und Menüs behalten ihre
 Eingabe — Scroll über einem Fenster ist Fenster-Scroll. Leerer
 Szenenraum (Himmel, Boden, die Desktop-Backdrop) gehört der
 Kamera.
+
+Das Mitgliedschaftsgesetz: Solange ein Output spatial läuft,
+lebt sein ganzer Workspace in der Stadt — Fenster gesellen sich
+hinzu, egal wann oder wo sie erscheinen. Die Stadt ist eine
+parallele, eigenständige Ansicht: Nichts wird je auf den
+flachen Outputs versteckt — ein Fenster, das auf einem
+Floating-Monitor liegt, zeichnet dort wie immer und steht
+zugleich als Gebäude in der Stadt. Auf dem Spatial-Output
+selbst ersetzt das Gebäude die flache Zeichnung, sodass dort
+nichts je doppelt erscheint. Was in der Stadt geboren wird,
+bleibt in ihr — seine flache Position landet auf der Region des
+Spatial-Outputs, für jeden flachen Monitor unsichtbar. Die
+Workspace-Nummer ist die Grenze zwischen den Welten: Was rein
+in 2D leben soll, wandert auf einen anderen Workspace.
 
 Szenen- und Kamera-Parameter sind zur Laufzeit über denselben
 Bus einstellbar — `scene.bg`, `camera.fov`,

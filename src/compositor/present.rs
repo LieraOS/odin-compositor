@@ -137,6 +137,42 @@ impl CompState {
     }
 }
 
+/// Drain one surface's frame-callback queue plus every
+/// subsurface below it, recursively. The Wayland contract knows
+/// no exception for subsurfaces: their content composites as
+/// part of the parent's frame, so when that frame presents,
+/// the children's callbacks are just as due as the parent's.
+/// Without this a client pacing itself on child-layer
+/// callbacks — Firefox's NativeLayerWayland does exactly that
+/// for video — wedges after its first frame: the frozen
+/// picture, running audio, mouse-revival defect. Children are
+/// collected before recursing so no sub_stack lock is held
+/// across the recursive call.
+pub(crate) fn drain_frames_tree(surf: &wayland_server::protocol::wl_surface::WlSurface, now: u32) {
+    let Some(sd) = surf.data::<SurfaceData>() else {
+        return;
+    };
+    {
+        let mut q = sd.frames.lock().unwrap();
+        for (cb, _) in q.drain(..) {
+            cb.done(now);
+        }
+    }
+    let kids: Vec<wayland_server::protocol::wl_surface::WlSurface> = sd
+        .sub_stack
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|it| match it {
+            super::SubItem::Child(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    for c in kids {
+        drain_frames_tree(&c, now);
+    }
+}
+
 impl CompState {
     pub fn frame_done(&mut self, out_name: &str) {
         self.present_feedback(out_name);
@@ -175,12 +211,7 @@ impl CompState {
                 self.surf_shown_on(surf, out_name)
             };
             if show {
-                if let Some(sd) = surf.data::<SurfaceData>() {
-                    let mut q = sd.frames.lock().unwrap();
-                    for cb in q.drain(..) {
-                        cb.done(now);
-                    }
-                }
+                drain_frames_tree(surf, now);
             }
         }
         // Popups ride their parent's visibility — a popup over a
@@ -188,12 +219,7 @@ impl CompState {
         for p in self.popups.iter() {
             let parent_shown = !locked && self.surf_shown_on(&p.parent, out_name);
             if parent_shown {
-                if let Some(sd) = p.surf.data::<SurfaceData>() {
-                    let mut q = sd.frames.lock().unwrap();
-                    for cb in q.drain(..) {
-                        cb.done(now);
-                    }
-                }
+                drain_frames_tree(&p.surf, now);
             }
         }
         // Layers are output-bound, not workspace-bound — the
@@ -215,12 +241,7 @@ impl CompState {
                 }
             };
             if show {
-                if let Some(sd) = l.surf.data::<SurfaceData>() {
-                    let mut q = sd.frames.lock().unwrap();
-                    for cb in q.drain(..) {
-                        cb.done(now);
-                    }
-                }
+                drain_frames_tree(&l.surf, now);
             }
         }
         // X11 override-redirect windows float like popups but
@@ -228,25 +249,21 @@ impl CompState {
         if !locked {
             for surf in self.xpopups.iter() {
                 if self.geo_shown_on(surf, out_name) {
-                    if let Some(sd) = surf.data::<SurfaceData>() {
-                        let mut q = sd.frames.lock().unwrap();
-                        for cb in q.drain(..) {
-                            cb.done(now);
-                        }
-                    }
+                    drain_frames_tree(surf, now);
                 }
             }
+            // The cursor surface presents on whichever output
+            // the pointer is on — it never joins any of the
+            // sets above, so without this drain its frame
+            // callbacks never fire and cursor-update pacing
+            // clients (xwayland) wedge after their first image.
+            self.cursor_frame_done(out_name, now);
         }
         // Session-lock surfaces are the only ones presented while
         // locked — they pace normally.
         if locked {
             for surf in self.lock_surfaces() {
-                if let Some(sd) = surf.data::<SurfaceData>() {
-                    let mut q = sd.frames.lock().unwrap();
-                    for cb in q.drain(..) {
-                        cb.done(now);
-                    }
-                }
+                drain_frames_tree(&surf, now);
             }
         }
     }

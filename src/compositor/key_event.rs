@@ -50,6 +50,8 @@ impl CompState {
                 if let Some(action) = self.cfg.bindings.get(&(self.udev_mods, key)).cloned() {
                     if action == "toggle-layout" {
                         self.toggle_layout();
+                    } else if action == "close" {
+                        self.close_focused();
                     } else if action == "zoom-spatial" {
                         self.spatial_zoom_toggle();
                     } else if action == "cycle-focus" {

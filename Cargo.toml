@@ -1,6 +1,6 @@
 [package]
 name = "odin"
-version = "0.0.9"
+version = "0.1.0"
 edition = "2021"
 description = "Odin — a standalone Wayland compositor written in Rust"
 license = "GPL-3.0-or-later"

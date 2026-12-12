@@ -108,13 +108,27 @@ impl CompState {
     /// Games live off the unaccelerated pair — it must arrive
     /// even while the absolute position is locked or confined.
     pub(crate) fn rel_motion(&self, dx: f64, dy: f64, ux: f64, uy: f64) {
-        let Some(foc) = &self.focus else { return };
+        let Some(foc) = &self.focus else {
+            *self.rel_stat_nofocus.lock().unwrap() += 1;
+            return;
+        };
         let t = now_us();
+        let mut hit = false;
         for r in &self.rel_ptrs {
             if r.is_alive() && self.client_matches(foc, r.client()) {
                 r.relative_motion((t >> 32) as u32, t as u32, dx, dy, ux, uy);
+                hit = true;
             }
         }
+        if hit {
+            *self.rel_stat_sent.lock().unwrap() += 1;
+        } else {
+            *self.rel_stat_unmatched.lock().unwrap() += 1;
+        }
+        if self.locked() {
+            *self.rel_stat_locked.lock().unwrap() += 1;
+        }
+        *self.rel_stat_client.lock().unwrap() = self.client_name(foc.client().as_ref());
     }
 
     /// True while an active locked-pointer constraint freezes the
@@ -184,7 +198,12 @@ impl CompState {
             .map(|f| f.id() == surf.id())
             .unwrap_or(false);
         if on_focus && !was_active {
-            tracing::info!("constraint activated — confined/locked sent");
+            let kind = match &c.kind {
+                ConstraintKind::Lock(_) => "lock",
+                ConstraintKind::Confine(_) => "confine",
+            };
+            tracing::info!(kind, surf = surf.id().protocol_id(),
+                "constraint activated");
             let c = self.constraint.as_mut().unwrap();
             c.active = true;
             match &c.kind {
@@ -194,6 +213,8 @@ impl CompState {
             return;
         }
         if !on_focus && was_active {
+            tracing::info!(surf = surf.id().protocol_id(),
+                "constraint deactivated — focus left");
             {
                 let c = self.constraint.as_mut().unwrap();
                 c.active = false;

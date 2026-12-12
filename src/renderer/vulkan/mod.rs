@@ -47,6 +47,17 @@ pub(crate) const PARITIES: usize = 3;
 /// happens to share dims from the buffer actually still alive.
 pub(crate) struct ImpTex {
     pub tex: Tex,
+    /// dma-buf inode of the imported memory — the identity
+    /// check. Buffer object ids recycle, inodes never collide
+    /// across different dma-bufs, so a hit is only valid when
+    /// BOTH dimensions and inode match.
+    pub ino: u64,
+    /// Frame sequence of the last draw that used this entry —
+    /// the eviction clock. Pooled client buffers rotate out of
+    /// the scene for a frame or two between recommits; evicting
+    /// on scene-liveness threw away every import the moment the
+    /// client reusing it meant it was needed most.
+    pub last_seq: u64,
 }
 
 pub struct VulkanBackend {
@@ -77,6 +88,11 @@ pub struct VulkanBackend {
     /// the readback clip is the union of every queued set, so
     /// `cover_seq[i]` bounds what parity `i`'s pixels contain.
     pub(crate) cover_seq: [u64; PARITIES],
+    /// Render ordinal of the frame each slot carries — assigned
+    /// at queue submission, reported to the compositor's
+    /// release frontier when the slot's fence proves GPU
+    /// completion.
+    pub(crate) slot_seq: [u64; PARITIES],
     /// Sequence bound of the most recently retired readback —
     /// queued damage sets ≤ this are provably inside the pixels
     /// the present path may copy.
@@ -236,6 +252,7 @@ impl VulkanBackend {
             first_present: true,
             in_flight: [false; PARITIES],
             cover_seq: [0; PARITIES],
+            slot_seq: [0; PARITIES],
             presentable: 0,
             tex_cache: std::collections::HashMap::new(),
             fill_texs: std::collections::HashMap::new(),

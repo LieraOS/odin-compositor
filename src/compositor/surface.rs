@@ -41,9 +41,27 @@ pub struct SurfaceData {
     /// after the NEXT present, never inside the request handler
     /// (sending the destructor event mid-dispatch UAFs the
     /// dispatcher — that was the compositor crash).
-    pub frames: std::sync::Mutex<Vec<wl_callback::WlCallback>>,
+    /// Queued wl_callback objects with their registration time
+    /// (ms) — the timestamp feeds the starvation scan, which
+    /// treats any callback outstanding beyond two seconds as a
+    /// hard anomaly worth a full compositor-state dump.
+    pub frames: std::sync::Mutex<Vec<(wl_callback::WlCallback, u32)>>,
     /// Position in compositor space (move grab updates it).
     pub pos: std::sync::Mutex<(i32, i32)>,
+    /// World domain — decided ONCE at map time by the launch
+    /// context (the output under the pointer): a window born over
+    /// a Spatial output is a city citizen, anything else is flat.
+    /// The worlds never mix afterwards: flat outputs render only
+    /// flat windows, the city renders only its own — no mirroring
+    /// in either direction, and nothing can be dragged across.
+    pub city: std::sync::atomic::AtomicBool,
+    /// Whether the world-domain law applies to this surface at
+    /// all. Toplevels and popups are citizens of exactly one
+    /// world; everything else — layer-shell panels, the lock
+    /// screen, drag icons — is chrome that must draw wherever
+    /// it is anchored, or the spatial output would lose its
+    /// panels and, critically, the session lock.
+    pub dom_managed: std::sync::atomic::AtomicBool,
     /// The window currently sits in a tile slot of a Tiling
     /// output — set by apply_layout's tile assign, cleared by
     /// float_restore. Position decides membership, never a
@@ -372,6 +390,40 @@ impl CompState {
                         rx + (rw as i32 - bw) / 2 + cascade,
                         ry + (rh as i32 - bh) / 2 + cascade,
                     );
+                }
+            }
+        }
+        // World domain — decided once, here, by the launch
+        // context: the output under the pointer. A window born
+        // over a Spatial output is a city citizen for its whole
+        // life; everything else is flat. The worlds never mix
+        // afterwards — no dragging across, no mirroring.
+        {
+            let (pxx, pyy) = (self.ptr_pos.0 as i32, self.ptr_pos.1 as i32);
+            let city = self
+                .layout
+                .outputs
+                .values()
+                .find(|o| {
+                    o.enabled
+                        && pxx >= o.x
+                        && pxx < o.x + o.mode.0 as i32
+                        && pyy >= o.y
+                        && pyy < o.y + o.mode.1 as i32
+                })
+                .map(|o| matches!(o.policy, crate::wm::LayoutPolicy::Spatial))
+                .unwrap_or(false);
+            if let Some(sd) = surf.data::<SurfaceData>() {
+                sd.city.store(city, std::sync::atomic::Ordering::SeqCst);
+                sd.dom_managed.store(true, std::sync::atomic::Ordering::SeqCst);
+                info!(city, ptr = ?self.ptr_pos, "window domain decided at map");
+                if city {
+                    // The tower IS the program: a city citizen is
+                    // configured to the tower's proportions at
+                    // birth, so its four walls carry the content
+                    // without distortion.
+                    let (tw, th) = (self.spatial.tower_w as i32, self.spatial.tower_h as i32);
+                    super::xdg::configure_tl(self, sd, tw, th);
                 }
             }
         }

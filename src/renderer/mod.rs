@@ -120,7 +120,15 @@ pub trait Backend {
     /// next render call; the event loop calls this every tick
     /// so the last frame still lands once its fence retires.
     /// Returns the retired buffer's pixel pointer exactly once.
-    fn take_retired(&mut self) -> Option<*const u8> {
+    /// `comp`/`name` carry the fence completions into the
+    /// release anchor — on real hardware THIS path retires the
+    /// majority of frames, not render()'s own scan.
+    fn take_retired(
+        &mut self,
+        comp: &mut crate::compositor::CompState,
+        name: &str,
+    ) -> Option<*const u8> {
+        let _ = (comp, name);
         None
     }
 }

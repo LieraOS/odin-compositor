@@ -107,6 +107,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Nested {
         match event {
             xdg_toplevel::Event::Close => {
                 info!("nested window closed by host — exiting");
+                crate::log::flush();
                 std::process::exit(0);
             }
             // The host dictates our size (tiling, maximize) —

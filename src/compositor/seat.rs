@@ -170,6 +170,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for CompState {
             let (px, py) = (state.ptr_pos.0 as i32, state.ptr_pos.1 as i32);
             state.damage.push((px - 64, py - 64, 128, 128));
             state.dirty = true;
+            state.cursor_hidden = surface.is_none().then(|| client.id());
             state.cursor_surf = surface;
             state.cursor_hotspot = (hotspot_x, hotspot_y);
             // Last request wins — an explicit cursor surface
@@ -361,6 +362,14 @@ impl CompState {
         // Relative-pointer deltas go out first — they must flow
         // even while a lock freezes the visible cursor.
         self.rel_motion(dx, dy, ux, uy);
+        // wl_pointer.frame must follow every relative event before
+        // the next one arrives: XWayland overwrites its pending
+        // relative delta per event and only flushes it inside the
+        // frame handler, so two deltas without a frame between
+        // them silently lose the first. This is the contract the
+        // reference compositors implement — unconditionally, locked
+        // or not — and what raw-input games rely on.
+        self.frame_focused();
         if self.locked() {
             self.dirty = true;
             return;

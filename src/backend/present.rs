@@ -269,6 +269,19 @@ impl Output {
         async_hint: bool,
     ) -> bool {
         let t_flip = std::time::Instant::now();
+        // Nonblocking atomic path — probed at output setup; the
+        // whole point is that the submission below NEVER parks
+        // the event loop inside the driver (nv_drm_atomic_commit
+        // accounted for a third of the loop's wall time on
+        // NVIDIA). Legacy flips below remain the fallback for
+        // drivers without a complete atomic property set.
+        if self.atomic.is_some() {
+            let ok = self.flip_or_modeset_atomic(fb, comp);
+            comp.stat_flip_ms = comp
+                .stat_flip_ms
+                .max(t_flip.elapsed().as_secs_f64() * 1000.0);
+            return ok;
+        }
         if !self.crtc_set {
             tracing::info!("drm: set_crtc...");
             if let Err(err) = self.card.set_crtc(
@@ -316,6 +329,7 @@ impl Output {
                 return false;
             }
             self.crtc_set = true;
+            self.hwcursor.invalidate_move();
             self.last_fb = Some(fb);
             // A modeset lands the fb on the CRTC immediately —
             // same protection as a pending flip, and the release
@@ -456,10 +470,10 @@ impl Output {
         // client buffer with stale pixels. Drain it so the
         // backend's pipeline stays consistent, but never present.
         if self.direct_buf.is_some() {
-            self.backend.take_retired();
+            self.backend.take_retired(comp, &self.name);
             return;
         }
-        let Some(px_ptr) = self.backend.take_retired() else {
+        let Some(px_ptr) = self.backend.take_retired(comp, &self.name) else {
             return;
         };
         // Direct scanout: the retired pointer is a stale readback

@@ -175,6 +175,15 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // fence (explicit syncobj point or implicit dmabuf
             // fence) signaled since the last tick land on-screen.
             state.comp.sync_tick();
+            // The wall-clock cap inside drain_releases only
+            // bites if the drain RUNS — and its trigger events
+            // (render fences, flip completions) all stop firing
+            // in exactly the starvation scenario the cap exists
+            // for: no client commits means no damage means no
+            // renders. This timer fires unconditionally, so the
+            // 250 ms bound is real even when the compositor
+            // itself has nothing left to draw.
+            state.comp.drain_releases();
             // The XWM handshake also ticks here — the first write
             // can't wait for POLLIN since the reply only comes
             // after we send the setup request.
@@ -267,6 +276,65 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // Spatial camera — held nav keys integrate into
             // eye/yaw/pitch once per tick; movement damages.
             state.comp.spatial_tick();
+            // Publish which outputs scan a client buffer
+            // directly — the release drain picks the strict
+            // scanout anchor for exactly those, everything else
+            // releases on GPU render completion.
+            state.comp.direct_scanouts = state
+                .outputs
+                .iter()
+                .filter(|o| o.direct_buf.is_some())
+                .map(|o| o.name.clone())
+                .collect();
+            // Wire the scanout-share capture channel: outputs
+            // are constructed before the compositor exists, so
+            // register() at scanout setup time ran against a
+            // None share and every capture fell back to the
+            // dmabuf-blind CPU composite. Assign the share once
+            // here; re-register whenever the entry is missing
+            // (hotplug, modeset re-creation) and the scanout
+            // memory exists.
+            for out in &mut state.outputs {
+                if out.scanout_share.is_none() {
+                    out.scanout_share = Some(state.comp.scanout_share.clone());
+                }
+                if out.scan_maps.len() == 3 {
+                    let missing = out
+                        .scanout_share
+                        .as_ref()
+                        .map(|sh| !sh.lock().unwrap().contains_key(&out.name))
+                        .unwrap_or(false);
+                    if missing {
+                        super::scanout_share::register(out);
+                        super::scanout_share::note_scanned(out);
+                    }
+                }
+            }
+            // Starvation scan — throttled to once per second;
+            // the detector itself is a no-op when no client has
+            // frame callbacks outstanding past the threshold.
+            thread_local! {
+                static STARVE: std::cell::RefCell<(
+                    std::time::Instant,
+                    crate::compositor::starve_scan::StarveLog,
+                )> = std::cell::RefCell::new((
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(2))
+                        .unwrap_or_else(std::time::Instant::now),
+                    crate::compositor::starve_scan::StarveLog::new(),
+                ));
+            }
+            STARVE.with(|st| {
+                let mut st = st.borrow_mut();
+                if st.0.elapsed().as_secs() >= 1 {
+                    st.0 = std::time::Instant::now();
+                    crate::compositor::starve_scan::scan(
+                        &mut state.comp,
+                        &state.outputs,
+                        &mut st.1,
+                    );
+                }
+            });
             // Damage-driven frames: composite only when the scene
             // changed — a fixed-cadence full-CPU composite would
             // starve input dispatch (libinput "event processing

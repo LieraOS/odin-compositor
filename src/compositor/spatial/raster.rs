@@ -396,6 +396,7 @@ mod tests {
                 tint: [1.0, 1.0, 1.0, 1.0],
             }],
             by_surf: HashMap::new(),
+            faces: HashMap::new(),
             slots: Vec::new(),
             prop_slots: Vec::new(),
             pv_inv,

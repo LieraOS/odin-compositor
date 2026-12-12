@@ -261,6 +261,9 @@ fn draw_cursor_overlay(
 ) {
     let cx = state.ptr_pos.0 as i32 - out_origin.0;
     let cy = state.ptr_pos.1 as i32 - out_origin.1;
+    if state.cursor_hidden.is_some() && state.cursor_img.is_none() {
+        return;
+    }
     if let Some(img) = &state.cursor_img {
         crate::cursor::blit_img(frame, fw as u32, fh as u32, img, cx - img.hx, cy - img.hy);
         return;

@@ -28,6 +28,15 @@ impl CompState {
         let Some(sd) = surf.data::<SurfaceData>() else {
             return true; // aux surfaces are not workspace-bound
         };
+        // A city citizen lives in the city, not on a workspace —
+        // it is visible exactly while a spatial output exists.
+        if sd.city.load(std::sync::atomic::Ordering::SeqCst) {
+            return self
+                .layout
+                .outputs
+                .values()
+                .any(|o| o.enabled && matches!(o.policy, crate::wm::LayoutPolicy::Spatial));
+        }
         let ws = *sd.ws.lock().unwrap();
         self.layout
             .outputs

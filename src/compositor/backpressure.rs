@@ -1,38 +1,40 @@
 // Copyright (C) 2026 Jörg Schröder
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Per-client commit-rate backpressure — one runaway client must
-//! never saturate the event loop. Commit accounting is a sliding
-//! 1 s window per client; exceeding the ceiling strikes it, and
-//! sustained flooding across consecutive windows kills the
-//! client with a protocol error. Disconnect is the honest
-//! answer: a client committing faster than any display can
-//! present is asking for frames that can never be shown — the
-//! observed signature (a layer client burst-committing hundreds
-//! of multi-MB shm buffers) took the whole session down before
-//! this existed.
+//! Per-client commit-rate accounting — diagnostics only. Rates
+//! are tracked in sliding 1 s windows and logged when they pass
+//! the pacing ceiling; nothing is ever disconnected. Killing the
+//! client was the original design here and is the wrong answer
+//! twice over: XWayland multiplexes every X11 window over one
+//! connection, so per-connection accounting cannot tell a
+//! flooding application from ordinary parallel load — and
+//! pulling down XWayland kills every X11 client at once, the
+//! exact session-wide damage the mechanism was meant to prevent.
+//! The compositor only ever renders the newest committed buffer,
+//! so a client committing faster than any display can present
+//! mostly wastes its own resources — measured upload cost during
+//! an 800 commits/s game flood was zero — and reference
+//! compositors carry no kill mechanism either.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
-use wayland_backend::protocol::ProtocolError;
 use wayland_backend::server::ClientId;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::Resource;
 
 use super::CompState;
 
-/// Commits-per-second ceiling for one client — about 4× the
-/// fastest refresh we drive. No legitimate workload out-commits
-/// it: games pace via fifo/frame callbacks far below, and
-/// damage-only commits stay cheap. Overage is always a broken
-/// client, never a fast one.
+/// Commits-per-second ceiling floor for one client — the bound
+/// never drops below this even on slow outputs, and scales up
+/// with the fastest enabled refresh (see note_commit). Broken
+/// clients flood in the thousands; honest frame pacing stays
+/// far below even the floor on a 60 Hz desktop.
 const COMMITS_PER_SEC: u32 = 240;
-/// Consecutive flooded windows before disconnect — a single
-/// over-limit second can be a startup burst; three in a row is
-/// pathology. The delay also keeps the kill from racing a
-/// client that recovers on its own.
+/// Consecutive flooded windows before a diagnostic warning —
+/// a single over-limit second can be a startup burst; three
+/// in a row is a sustained pattern worth investigating.
 const MAX_STRIKES: u32 = 3;
 /// Length of one accounting window.
 const WINDOW: Duration = Duration::from_secs(1);
@@ -59,18 +61,34 @@ impl CommitRate {
 
 impl CompState {
     /// Count one wl_surface.commit against the committing
-    /// client's window. A client exceeding COMMITS_PER_SEC for
-    /// MAX_STRIKES consecutive windows is disconnected with a
-    /// wl_display.implementation error — the protocol-level
-    /// "compositor-defined error" code — naming the surface it
-    /// flooded through. Cheap fast path: one hash lookup and an
-    /// integer bump per commit. Returns true when the client
-    /// was just killed — the caller must not touch the surface
-    /// further.
-    pub fn note_commit(&mut self, surf: &WlSurface) -> bool {
+    /// client's window. Sustained flooding is logged for
+    /// diagnosis; the client is never disconnected for it.
+    /// Cheap fast path: one hash lookup and an integer bump
+    /// per commit.
+    pub fn note_commit(&mut self, surf: &WlSurface) {
         let Some(client) = surf.client() else {
-            return false;
+            return;
         };
+        // The honest ceiling scales with the fastest enabled
+        // output: frame-paced clients commit per present, and
+        // several surfaces per frame are legitimate — a video
+        // player driving its plane plus the UI parent commits
+        // 2× refresh, Firefox's layered pipeline reaches similar
+        // multiples. At 144 Hz that is 288/s — above the fixed
+        // 240 bound, so honest playback would eat three strikes
+        // and die seconds into the first video once pacing
+        // actually flows. 4× the fastest refresh covers paced
+        // pipelines at any rate; a truly broken client floods in
+        // the thousands regardless of ceiling arithmetic.
+        let max_hz = self
+            .layout
+            .outputs
+            .values()
+            .filter(|o| o.enabled)
+            .map(|o| o.mode.2)
+            .max()
+            .unwrap_or(60);
+        let ceiling = COMMITS_PER_SEC.max(max_hz.saturating_mul(4));
         let id = client.id();
         let now = Instant::now();
         let rates = &mut self.commit_rates;
@@ -81,7 +99,7 @@ impl CompState {
             let count = rate.count;
             rate.window = now;
             rate.count = 0;
-            if count > COMMITS_PER_SEC {
+            if count > ceiling {
                 rate.strikes += 1;
                 if rate.strikes >= MAX_STRIKES {
                     let name = self
@@ -90,24 +108,8 @@ impl CompState {
                         .cloned()
                         .unwrap_or_else(|| "?".into());
                     warn!(client = %name, commits_per_sec = count,
-                          "commit flood — client disconnected");
-                    rates.remove(&id);
-                    client.kill(
-                        &self.dh,
-                        ProtocolError {
-                            // wl_display error code 3
-                            // "implementation" — the standard
-                            // channel for compositor-defined
-                            // enforcement errors.
-                            code: 3,
-                            object_id: surf.id().protocol_id(),
-                            object_interface: WlSurface::interface().name.to_string(),
-                            message: format!(
-                                "commit flood: {count} commits/s exceeds the {COMMITS_PER_SEC}/s pacing bound"
-                            ),
-                        },
-                    );
-                    return true;
+                          "commit flood — sustained high commit rate (diagnostic only)");
+                    rate.strikes = 0;
                 }
                 let name = self
                     .client_names
@@ -121,7 +123,6 @@ impl CompState {
             }
         }
         rate.count += 1;
-        false
     }
 }
 

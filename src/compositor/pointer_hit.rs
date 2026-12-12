@@ -101,23 +101,26 @@ impl CompState {
                     continue;
                 }
                 // Popups of a hidden-workspace parent can't be hit.
-                if !self.ws_visible(&p.parent) {
+                if !self.popup_tree_visible(&p.parent) {
                     continue;
                 }
-                let parent_pos = p
-                    .parent
-                    .data::<SurfaceData>()
-                    .map(|sd| *sd.pos.lock().unwrap())
-                    .unwrap_or((0, 0));
-                let px = parent_pos.0 + p.rel.0;
-                let py = parent_pos.1 + p.rel.1;
+                let (px, py) = self.popup_abs(p);
+                // The hitbox is the LIVE buffer size, not the
+                // creation-time positioner size — menus grow and
+                // shrink dynamically (scrollable menus, lazy
+                // content), and a frozen rect turns the grown
+                // area click-through: the click lands in the
+                // window below, which both dismisses the menu
+                // and clicks the wrong window in one motion.
+                let Some(sd) = p.surf.data::<SurfaceData>() else {
+                    continue;
+                };
+                let (bw, bh) = self.surf_size(sd);
                 if x >= px as f64
-                    && x < (px + p.size.0) as f64
+                    && x < (px + bw) as f64
                     && y >= py as f64
-                    && y < (py + p.size.1) as f64
-                    && p.surf
-                        .data::<SurfaceData>()
-                        .is_some_and(|sd| Self::in_region(sd, x - px as f64, y - py as f64))
+                    && y < (py + bh) as f64
+                    && Self::in_region(sd, x - px as f64, y - py as f64)
                 {
                     return Some((p.surf.clone(), x - px as f64, y - py as f64));
                 }
@@ -152,6 +155,15 @@ impl CompState {
             });
         }
         for s in self.order.iter().rev() {
+            // World-domain law at the hit gate — a click must
+            // never land on a window the output does not show.
+            if let Some(sd) = s.data::<SurfaceData>() {
+                let managed = sd.dom_managed.load(std::sync::atomic::Ordering::SeqCst);
+                let city = sd.city.load(std::sync::atomic::Ordering::SeqCst);
+                if managed && spatial_here != city {
+                    continue;
+                }
+            }
             // Hidden-workspace windows are click-through ghosts.
             if !self.ws_visible(s) {
                 continue;
@@ -247,13 +259,21 @@ impl CompState {
     /// the owning window focused.
     pub(crate) fn hit_window(&self, x: f64, y: f64) -> Option<(wl_surface::WlSurface, f64, f64)> {
         if let Some((s, lx, ly)) = self.hit(x, y) {
-            if let Some(pop) = self.popups.iter().find(|p| p.surf.id() == s.id()) {
-                let pos = pop
-                    .parent
-                    .data::<SurfaceData>()
-                    .map(|sd| *sd.pos.lock().unwrap())
-                    .unwrap_or((0, 0));
-                return Some((pop.parent.clone(), x - pos.0 as f64, y - pos.1 as f64));
+            if self.popups.iter().any(|p| p.surf.id() == s.id()) {
+                // Walk the popup chain to its root — a submenu's
+                // parent is itself a popup, and focusing THAT
+                // would strand keyboard focus on a surface that
+                // vanishes with the menu. The owning window at
+                // the chain's end is the focus target.
+                let mut root = s.clone();
+                for _ in 0..8 {
+                    match self.popups.iter().find(|p| p.surf.id() == root.id()) {
+                        Some(p) => root = p.parent.clone(),
+                        None => break,
+                    }
+                }
+                let (ox, oy) = self.local_origin(&root);
+                return Some((root, x - ox, y - oy));
             }
             return Some((s, lx, ly));
         }
@@ -278,12 +298,8 @@ impl CompState {
             }
         }
         if let Some(pop) = self.popups.iter().find(|p| p.surf.id() == surf.id()) {
-            let pos = pop
-                .parent
-                .data::<SurfaceData>()
-                .map(|sd| *sd.pos.lock().unwrap())
-                .unwrap_or((0, 0));
-            return ((pos.0 + pop.rel.0) as f64, (pos.1 + pop.rel.1) as f64);
+            let (ax, ay) = self.popup_abs(pop);
+            return (ax as f64, ay as f64);
         }
         surf.data::<SurfaceData>()
             .map(|sd| {

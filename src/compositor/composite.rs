@@ -67,6 +67,17 @@ impl CompState {
         for item in self.scene() {
             match item {
                 SceneItem::Surf { surf, x, y } => {
+                    // World-domain law — identical twin of the
+                    // vulkan draw gate, so the software path
+                    // renders the same truth.
+                    if let Some(sd) = surf.data::<super::surface::SurfaceData>() {
+                        if sd.dom_managed.load(std::sync::atomic::Ordering::SeqCst) {
+                            let city = sd.city.load(std::sync::atomic::Ordering::SeqCst);
+                            if sp_scene.is_some() != city {
+                                continue;
+                            }
+                        }
+                    }
                     // Spatial-mapped surfaces already painted as
                     // billboards — wallpaper and window rects are
                     // stale 2D space here, never HUD content.
@@ -120,6 +131,9 @@ impl CompState {
                     clip,
                 );
             }
+        }
+        if self.cursor_hidden.is_some() && self.cursor_img.is_none() {
+            return;
         }
         if let Some(img) = &self.cursor_img {
             let (cx, cy) = (

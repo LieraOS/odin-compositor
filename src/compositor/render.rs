@@ -74,35 +74,43 @@ impl CompState {
                 continue;
             }
             // Windows on a hidden workspace draw nothing either —
-            // same skip, different reason.
-            if !self.ws_visible(surf) {
+            // same skip, different reason. City citizens are the
+            // exception: they always join the list because the
+            // spatial render paths match their buffers against
+            // the billboards from it (dropping them was the
+            // empty-walls bug) — the per-output draw gates keep
+            // them off flat monitors instead.
+            if !sd.city.load(std::sync::atomic::Ordering::SeqCst) && !self.ws_visible(surf) {
                 continue;
             }
             // SSD chrome under the window's own pixels — the
             // frame rect covers the decorated extent so borders
             // and titlebar show around the content, the close
             // button sits inside the titlebar band.
-            out.extend(self.ssd_fills(surf));
+            // A city citizen has no 2D chrome at all — frame fills
+            // are flat-world geometry and would leak onto flat
+            // monitors as an empty window frame.
+            if !sd.city.load(std::sync::atomic::Ordering::SeqCst) {
+                out.extend(self.ssd_fills(surf));
+            }
             if let Some(it) = place(surf) {
                 self.push_with_subs(&mut out, it);
             }
         }
         // Popups ride above the whole stacking order — their draw
         // position follows the parent plus the positioner offset.
-        for p in self.popups.iter().filter(|p| self.ws_visible(&p.parent)) {
-            let Some(pp) = p
-                .parent
-                .data::<SurfaceData>()
-                .map(|sd| *sd.pos.lock().unwrap())
-            else {
-                continue;
-            };
+        for p in self
+            .popups
+            .iter()
+            .filter(|p| self.popup_tree_visible(&p.parent))
+        {
+            let (ax, ay) = self.popup_abs(p);
             self.push_with_subs(
                 &mut out,
                 SceneItem::Surf {
                     surf: p.surf.clone(),
-                    x: pp.0 + p.rel.0,
-                    y: pp.1 + p.rel.1,
+                    x: ax,
+                    y: ay,
                 },
             );
         }

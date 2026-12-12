@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Backend layer — session hardware access (drm, input).
+pub(crate) mod atomic;
 pub(crate) mod direct;
 pub mod drm;
 pub mod eventloop;

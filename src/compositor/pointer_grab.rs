@@ -88,6 +88,14 @@ impl CompState {
                         wh + 2 * MOVE_DAMAGE_PAD,
                     ));
                 }
+                // Damage alone does not schedule a frame — the
+                // render loop gates on `dirty`, and nothing else
+                // in a drag sets it. Self-repainting clients
+                // (browsers) masked this for years: their own
+                // commits flagged dirty often enough to make the
+                // drag look fluid, while static windows moved at
+                // the rate incidental damage happened to arrive.
+                self.dirty = true;
                 // Popups follow their parent automatically at draw.
                 // X windows: the X side owns its own coordinates —
                 // push our placement back or it desyncs.

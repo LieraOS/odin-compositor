@@ -22,7 +22,11 @@ impl Backend for VulkanBackend {
     /// fence already signaled and hands out the newest one's
     /// pixels, so idle ticks still present the latest frame
     /// without touching the GPU queue.
-    fn take_retired(&mut self) -> Option<*const u8> {
+    fn take_retired(
+        &mut self,
+        comp: &mut crate::compositor::CompState,
+        name: &str,
+    ) -> Option<*const u8> {
         let mut newest: Option<usize> = None;
         let mut newest_seq = 0u64;
         for i in 0..super::PARITIES {
@@ -34,6 +38,11 @@ impl Backend for VulkanBackend {
                 Ok(true)
             ) {
                 self.in_flight[i] = false;
+                // The release anchor: this frame's client
+                // buffers are provably out of GPU use — on
+                // hardware this idle-tick path retires most
+                // frames, not render()'s scan.
+                comp.note_render_fence(name, self.slot_seq[i]);
                 // This parity's pixels now hold every damage set
                 // its submission covered — raise the presentable
                 // bound so the queue may drain them. The bound
@@ -143,6 +152,11 @@ impl Backend for VulkanBackend {
                     && matches!(dev.get_fence_status(self.target.fences[i]), Ok(true))
                 {
                     self.in_flight[i] = false;
+                    // GPU completion is the release anchor — the
+                    // compositor stops reading this frame's
+                    // client buffers right here, one-to-two
+                    // frames after they were displaced.
+                    comp.note_render_fence(&spec.name, self.slot_seq[i]);
                     // Same ordering rule as take_retired: index
                     // order is not submission order once `cur`
                     // wrapped — the presentable bound must never
@@ -221,6 +235,7 @@ impl Backend for VulkanBackend {
                 // The slot is free now; its old pixels die with
                 // this frame's overwrite, so it is NOT a retiree.
                 self.in_flight[c] = false;
+                comp.note_render_fence(&spec.name, self.slot_seq[c]);
                 c
             }
         };
@@ -356,6 +371,23 @@ impl Backend for VulkanBackend {
             // browser. They ride along, mapped through the
             // same fullscreen transform (relative offset to
             // the parent, scaled); their size stays natural.
+            // World-domain law at the draw gate — a spatial
+            // output renders only city citizens, a flat output
+            // only flat windows. Popups/subsurfaces ride with
+            // their parent's domain by inheritance of the
+            // surface data flag set at map time.
+            let dom = item_surf
+                .data::<crate::compositor::surface::SurfaceData>()
+                .map(|sd| {
+                    (
+                        sd.dom_managed.load(std::sync::atomic::Ordering::SeqCst),
+                        sd.city.load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                })
+                .unwrap_or((false, false));
+            if dom.0 && spec.spatial != dom.1 {
+                continue;
+            }
             let zoomed_here = zoom
                 .as_ref()
                 .is_some_and(|z| z.id() == item_surf.id());
@@ -546,48 +578,61 @@ impl Backend for VulkanBackend {
                 u.2 = Some(Vec::new());
                 (rects, since)
             };
-            queue_draw(
-                &self.ctx,
-                &self.pipe,
-                cmd,
-                ds_pool,
-                &mut self.arena,
-                &mut self.tex_cache,
-                &mut self.tex_pool,
-                &mut draws,
-                &mut live,
-                &spec,
-                buf_id,
-                gen,
-                src,
-                stride,
-                bw,
-                bh,
-                &sp_slot.map_or(
-                    Geo::Ndc {
-                        px: item_x,
-                        py: item_y,
-                        dw,
-                        dh,
-                    },
-                    |(mvp, tint, ord)| Geo::Spatial { mvp, tint, ord },
-                ),
-                uv,
-                // Committed wp_alpha_modifier — None is identity.
-                sd.alpha.lock().unwrap().unwrap_or(1.0) as f32,
-                upload_dmg.as_deref(),
-                dmg_since,
-                staging.as_deref_mut(),
-                dma.as_ref(),
-                &mut self.imp_cache,
-                &mut self.imp_worker,
-                &mut self.imp_surf,
-                &mut self.imp_bad,
-                &mut self.tex_retire,
-                self.frame_seq,
-                item_surf.id(),
-                            &mut starved,
-            )?;
+            // A city window is drawn once per tower wall — every
+            // wall carries the same texture; everything else (flat
+            // windows, popups, subsurfaces) has exactly one geometry.
+            let geos: Vec<Geo> = match sp_scene.as_ref().and_then(|sc| sc.faces.get(&item_surf.id()).map(|v| (sc, v))) {
+                Some((sc, v)) => v
+                    .iter()
+                    .map(|&ix| Geo::Spatial {
+                        mvp: sc.items[ix].mvp,
+                        tint: sc.items[ix].tint,
+                        ord: ix as u32,
+                    })
+                    .collect(),
+                None => vec![Geo::Ndc {
+                    px: item_x,
+                    py: item_y,
+                    dw,
+                    dh,
+                }],
+            };
+            for geo in &geos {
+                queue_draw(
+                    &self.ctx,
+                    &self.pipe,
+                    cmd,
+                    ds_pool,
+                    &mut self.arena,
+                    &mut self.tex_cache,
+                    &mut self.tex_pool,
+                    &mut draws,
+                    &mut live,
+                    &spec,
+                    buf_id.clone(),
+                    gen,
+                    src,
+                    stride,
+                    bw,
+                    bh,
+                    geo,
+                    uv,
+                    // Committed wp_alpha_modifier — None is identity.
+                    sd.alpha.lock().unwrap().unwrap_or(1.0) as f32,
+                    upload_dmg.as_deref(),
+                    dmg_since,
+                    staging.as_deref_mut(),
+                    dma.as_ref(),
+                    &mut self.imp_cache,
+                    &mut self.imp_worker,
+                    &mut self.imp_surf,
+                    &mut self.imp_bad,
+                    &mut self.tex_retire,
+                    self.frame_seq,
+                    item_surf.id(),
+                                &mut starved,
+                )?;
+            }
             // Cooperative yield — keep input + cursor live
             // during heavy upload bursts.
             if t_tick.elapsed().as_millis() >= 8 {
@@ -620,7 +665,8 @@ impl Backend for VulkanBackend {
         // as the CPU path), then a client cursor surface, then the
         // fallback arrow. A hardware cursor plane owns this
         // output's pointer — skip every software path.
-        let mut cursor_done = comp.hw_cursor.contains(&spec.name);
+        let mut cursor_done = comp.hw_cursor.contains(&spec.name)
+            || (comp.cursor_hidden.is_some() && comp.cursor_img.is_none());
         // A hardware cursor plane owns this output — the themed
         // image must NOT be composited too, or the pointer shows
         // twice: the plane's live position plus a frame-behind
@@ -809,6 +855,7 @@ impl Backend for VulkanBackend {
         // moving a forgotten Devin window no longer repaints
         // both monitors wholesale for every in-flight import.
         if !starved.is_empty() {
+            comp.stat_starved += starved.len() as u64;
             comp.damage.extend(starved.drain(..));
             comp.dirty = true;
         }
@@ -995,6 +1042,7 @@ impl Backend for VulkanBackend {
                 .stat_submit_ms
                 .max(t_submit.elapsed().as_secs_f64() * 1000.0);
             self.in_flight[self.cur] = true;
+            self.slot_seq[self.cur] = comp.note_render_submitted(&spec.name);
             // The clip this submission drained covers every queued
             // damage set — remember the bound so presents only
             // copy regions the readback actually contains.
@@ -1009,6 +1057,7 @@ impl Backend for VulkanBackend {
             if self.first_present {
                 dev.wait_for_fences(&[self.target.fences[self.cur]], true, 1_000_000_000)?;
                 self.in_flight[self.cur] = false;
+                comp.note_render_fence(&spec.name, self.slot_seq[self.cur]);
                 // We present our own parity — its coverage bound
                 // applies to the pixels being returned.
                 self.presentable = self.cover_seq[self.cur];
@@ -1038,14 +1087,25 @@ impl Backend for VulkanBackend {
             }
         }
         // Imported textures destroy instead of pooling — their
-        // memory belongs to one specific dmabuf. Same aging:
-        // an import evicted this frame may still be sampled by
-        // the submissions of the frames in flight right now.
+        // memory belongs to one specific dmabuf. Eviction is by
+        // GRACE, not scene-liveness: a pooled client buffer
+        // rotates out of the scene for a frame or two between
+        // recommits, and liveness eviction threw away the import
+        // exactly when the client was about to need it — every
+        // frame paid a fresh object creation on the worker, and
+        // the NVIDIA driver's device lock put that cost inside
+        // the render queue's submissions. 600 frames of grace
+        // covers pause/resume and the slowest rotation; inode
+        // validation in the hit path makes the extended lifetime
+        // collision-proof. Same aging on retirement: an import
+        // evicted this frame may still be sampled by the
+        // submissions of the frames in flight right now.
+        const IMP_GRACE: u64 = 600;
         let stale_imp: Vec<_> = self
             .imp_cache
-            .keys()
-            .filter(|id| !live.contains(*id))
-            .cloned()
+            .iter()
+            .filter(|(_, it)| fs.wrapping_sub(it.last_seq) > IMP_GRACE)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in stale_imp {
             if let Some(it) = self.imp_cache.remove(&id) {
