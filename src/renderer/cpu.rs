@@ -4,7 +4,7 @@
 //! Software fallback — the existing CPU composite into a dumb
 //! buffer. Always available; selected only when no GPU path exists.
 
-use super::{Backend, OutputSpec};
+use super::{Backend, OutputSpec, Produced};
 
 pub struct CpuBackend {
     /// Packed RGBA scratch the scene is composited into before the
@@ -25,9 +25,8 @@ impl Backend for CpuBackend {
         spec: OutputSpec,
         _cover_clip: Option<&[(i32, i32, i32, i32)]>,
         _cover_seq: u64,
-        _blocked: u8,
         tick: &mut dyn FnMut(&mut crate::compositor::CompState),
-    ) -> anyhow::Result<&[u8]> {
+    ) -> anyhow::Result<Produced> {
         let need = (spec.w * spec.h * 4) as usize;
         if self.pixels.len() != need {
             self.pixels = vec![0u8; need];
@@ -83,6 +82,6 @@ impl Backend for CpuBackend {
                 damage.as_ref().map(|_| local.as_slice()),
             );
         }
-        Ok(&self.pixels)
+        Ok(Produced::Pixels(self.pixels.as_ptr()))
     }
 }

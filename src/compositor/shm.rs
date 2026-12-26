@@ -348,7 +348,7 @@ impl Dispatch<wl_region::WlRegion, RegionData> for CompState {
 
 /// Subtract rectangle (bx,by,bw,bh) from (ax,ay,aw,ah) — returns
 /// the up-to-four rects covering what remains of A.
-fn rect_subtract(
+pub(crate) fn rect_subtract(
     ax: i32,
     ay: i32,
     aw: i32,

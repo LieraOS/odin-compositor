@@ -69,6 +69,7 @@ impl CompState {
         // lock would freeze the cursor forever.
         if let Some(c) = &self.constraint {
             if !c.surf.is_alive() {
+                tracing::info!(active = c.active, "constraint dropped — surface died");
                 self.constraint = None;
                 removed = true;
             }

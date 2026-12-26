@@ -261,6 +261,11 @@ impl super::render::Output {
             }
             self.flip_pending = None;
             self.flip_completed = self.flip_completed.max(ordinal);
+            // Scanout bookkeeping: the lost event's flip did
+            // land — the pending slot became the scanning one.
+            if let Some(idx) = self.scanout_pending.take() {
+                self.scanout_scanning = Some(idx);
+            }
             comp.note_flip_landed(&self.name);
             tracing::warn!(
                 output = %self.name,
@@ -281,7 +286,13 @@ impl super::render::Output {
                 self.last_fb = Some(fb);
                 self.flip_submitted += 1;
                 self.flip_pending = Some((std::time::Instant::now(), self.flip_submitted));
-                self.flipped_parity = self.scan_fbs.iter().position(|&f| f == fb);
+                // Scanout bookkeeping: every atomic commit is
+                // asynchronous — even the first modeset — so the
+                // target slot is flip-pending until its event
+                // lands, never immediately scanning.
+                if let Some(idx) = self.scanout_idx_of(fb) {
+                    self.scanout_pending = Some(idx);
+                }
                 // note_flip_submitted for EVERY commit, first
                 // included: unlike the legacy set_crtc the atomic
                 // modeset is asynchronous — the fb reaches the
@@ -294,7 +305,6 @@ impl super::render::Output {
                     self.master_denials = 0;
                     tracing::info!(output = %self.name, "udev output: atomic mode set, first frame presented");
                 }
-                super::scanout_share::note_scanned(self);
                 true
             }
             Err(err) => {
@@ -326,17 +336,15 @@ impl super::render::Output {
                 // after all: retire the path, reset the crtc
                 // bookkeeping so the legacy modeset re-runs
                 // cleanly, and let the next offer present.
-                if !self.scan_fbs.is_empty() {
-                    tracing::warn!(?err, output = %self.name,
-                        "atomic commit rejected scanout fb — disabling direct scanout");
-                    self.scan_fbs.clear();
-                } else {
-                    tracing::warn!(?err, output = %self.name,
-                        "atomic commit failed — output falls back to legacy flips");
-                    self.atomic = None;
-                    self.crtc_set = false;
-                    self.last_fb = None;
-                }
+                tracing::warn!(?err, output = %self.name,
+                    "atomic commit failed — output falls back to legacy flips");
+                self.atomic = None;
+                self.crtc_set = false;
+                self.last_fb = None;
+                // Nothing is in flight and nothing scans — the
+                // legacy modeset re-runs from scratch.
+                self.scanout_pending = None;
+                self.scanout_scanning = None;
                 false
             }
         }

@@ -161,6 +161,7 @@ pub fn render_test(card_fd: RawFd) -> Result<String> {
             target.readbacks[0].buf,
             w,
             h,
+            w,
             None,
         );
         dev.end_command_buffer(target.cmds[0])?;
@@ -294,6 +295,7 @@ pub fn render_test(card_fd: RawFd) -> Result<String> {
             target.readbacks[1].buf,
             w,
             h,
+            w,
             Some(&[(20, 20, 10, 10)]),
         );
         dev.end_command_buffer(target.cmds[0])?;

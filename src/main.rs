@@ -98,6 +98,44 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    // Direct-drain feasibility probe: `odin --vk-boimport-probe
+    // /dev/dri/cardN [WxH]` — exports a dumb BO as dmabuf and
+    // imports it as a Vulkan storage buffer, the gate the
+    // direct-drain scanout path depends on.
+    if std::env::args().nth(1).as_deref() == Some("--vk-boimport-probe") {
+        let path = std::env::args()
+            .nth(2)
+            .unwrap_or_else(|| "/dev/dri/card1".into());
+        let (w, h) = std::env::args()
+            .nth(3)
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1920u32, 1200u32));
+        let fd = std::fs::File::open(&path).context("open drm node")?;
+        use std::os::fd::AsRawFd;
+        let res = renderer::vulkan::boimport_test::boimport_probe(fd.as_raw_fd(), w, h)?;
+        info!("vk-boimport-probe:\n{res}");
+        return Ok(());
+    }
+
+    // Direct-drain end-to-end test: `--vk-scanout-test
+    // /dev/dri/cardN` — renders red, drains it into an imported
+    // dumb BO at the BO's own pitch and verifies pixels plus
+    // padding poison on the host mapping. The gate for the
+    // direct-scanout present path.
+    if std::env::args().nth(1).as_deref() == Some("--vk-scanout-test") {
+        let path = std::env::args()
+            .nth(2)
+            .unwrap_or_else(|| "/dev/dri/card1".into());
+        let fd = std::fs::File::open(&path).context("open drm node")?;
+        use std::os::fd::AsRawFd as _;
+        let res = renderer::vulkan::scanout_test::scanout_test(fd.as_raw_fd())?;
+        info!("vk-scanout-test:\n{res}");
+        return Ok(());
+    }
+
     // Full-frame probe: `odin --vk-render-probe` compares submit
     // latency between a warm draw and one that first references a
     // freshly arena-bound texture — the session's real workload.

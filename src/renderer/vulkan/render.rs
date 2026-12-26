@@ -6,7 +6,8 @@
 
 use super::draw::{queue_draw, queue_fill, queue_spatial_solid, Draw, Geo};
 use super::target::Tex;
-use super::{scanout, upload, Backend, OutputSpec, VulkanBackend};
+use super::super::Produced;
+use super::{upload, Backend, OutputSpec, VulkanBackend};
 use anyhow::Result;
 use ash::vk;
 use wayland_server::Resource;
@@ -26,7 +27,7 @@ impl Backend for VulkanBackend {
         &mut self,
         comp: &mut crate::compositor::CompState,
         name: &str,
-    ) -> Option<*const u8> {
+    ) -> Option<Produced> {
         let mut newest: Option<usize> = None;
         let mut newest_seq = 0u64;
         for i in 0..super::PARITIES {
@@ -68,55 +69,16 @@ impl Backend for VulkanBackend {
         }
         let idx = newest?;
         self.last_out = Some(idx);
-        Some(self.target.readbacks[idx].ptr as *const u8)
+        Some(if self.scanout_active() {
+            Produced::Direct(idx)
+        } else {
+            Produced::Pixels(self.target.readbacks[idx].ptr)
+        })
     }
 
     /// Damage-set sequence bound of the presentable parity.
     fn presentable_seq(&self) -> u64 {
         self.presentable
-    }
-
-    /// Import-side direct scanout — each plane is a DRM dumb BO;
-    /// its dmabuf fd becomes a render target the draw phase writes
-    /// straight into scanout memory. One failed import kills the
-    /// whole path (partial parities can never flip safely).
-    fn attach_scanout(&mut self, planes: &[crate::renderer::DmaBufPlane]) -> bool {
-        use std::os::fd::AsRawFd;
-        if planes.len() != super::PARITIES || self.scan.is_some() {
-            return self.scan.is_some();
-        }
-        let mut imgs: Vec<scanout::ScanImg> = Vec::new();
-        for p in planes {
-            match scanout::ScanImg::import(&self.ctx, p.fd.as_raw_fd(), p.w, p.h, p.pitch) {
-                Ok(i) => imgs.push(i),
-                Err(err) => {
-                    tracing::warn!(?err, "scanout import failed — CPU-copy present stays");
-                    for i in imgs {
-                        i.destroy(&self.ctx.device);
-                    }
-                    return false;
-                }
-            }
-        }
-        match <[scanout::ScanImg; super::PARITIES]>::try_from(imgs) {
-            Ok(arr) => {
-                self.scan = Some(arr);
-                tracing::info!("vulkan direct scanout: rendering into imported dumb BOs");
-                true
-            }
-            Err(v) => {
-                for i in v {
-                    i.destroy(&self.ctx.device);
-                }
-                false
-            }
-        }
-    }
-
-    /// Parity of the last pixels handed out — the index the
-    /// Output's scan_fbs array mirrors.
-    fn last_retired(&self) -> Option<usize> {
-        self.last_out
     }
 
     fn render(
@@ -125,9 +87,8 @@ impl Backend for VulkanBackend {
         spec: OutputSpec,
         cover_clip: Option<&[(i32, i32, i32, i32)]>,
         cover_seq: u64,
-        blocked: u8,
         tick: &mut dyn FnMut(&mut crate::compositor::CompState),
-    ) -> Result<&[u8]> {
+    ) -> Result<Produced> {
         use crate::compositor::SurfaceData;
         let dev = &self.ctx.device;
         self.frame_seq = self.frame_seq.wrapping_add(1);
@@ -171,37 +132,42 @@ impl Backend for VulkanBackend {
                 }
             }
         }
-        // Parity is ONE coherent slot — cmd buffer, ds pool,
-        // fence and scan target all belong to `cur`. Pick it
-        // BEFORE touching any of them: resetting a fence and
-        // then rotating to a different parity would orphan the
-        // reset fence (unsignaled forever → every later wait on
-        // it eats the full timeout → forced CPU demotion).
-        // Candidates: not CRTC-scanned or flip-pending (blocked
-        // bitmask) and not the just-retired parity whose pixels
-        // present this frame. The staged parity rides in the
-        // blocked bitmask (Output side) — transiently, only while
-        // its flip waits out a pending one. A permanent exclusion
-        // here (always skipping `last_out`) starves the candidate
-        // set: blocked(2) + retired + permanent = all three
-        // parities gone, every render collapses into the n==0
-        // re-present fallback and client uploads stop entirely.
+        // Parity is ONE coherent slot — cmd buffer, ds pool and
+        // fence belong to `cur`. Pick it BEFORE touching any of
+        // them: resetting a fence and then rotating to a
+        // different parity would orphan the reset fence
+        // (unsignaled forever → every later wait on it eats the
+        // full timeout → forced CPU demotion). The one exclusion:
+        // the just-retired parity whose pixels the present path
+        // copies this frame — writing it mid-copy would tear the
+        // CPU readback.
         let mut candidates = [usize::MAX; super::PARITIES];
         let mut n = 0;
+        let scanout_on = self.scanout_active();
         for i in 0..super::PARITIES {
             let c = (self.cur + i) % super::PARITIES;
-            if blocked & (1 << c) == 0 && Some(c) != retired_idx {
-                candidates[n] = c;
-                n += 1;
+            if Some(c) == retired_idx {
+                continue;
             }
+            // A scanout BO the CRTC shows or is about to show
+            // (pending flip) is never a drain target — writing
+            // it mid-scan is exactly the tearing the ring
+            // exists to eliminate.
+            if scanout_on && (spec.scanout_mask >> c) & 1 != 0 {
+                continue;
+            }
+            candidates[n] = c;
+            n += 1;
         }
         if n == 0 {
             // No writable parity — re-present the newest retired
-            // one instead of scribbling into scanout.
+            // one instead of overwriting the readback mid-copy.
             let out = retired_idx.or(self.last_out).unwrap_or(self.cur);
             self.last_out = Some(out);
-            return Ok(unsafe {
-                std::slice::from_raw_parts(self.target.readbacks[out].ptr, (w * h * 4) as usize)
+            return Ok(if scanout_on {
+                Produced::Direct(out)
+            } else {
+                Produced::Pixels(self.target.readbacks[out].ptr)
             });
         }
         // Prefer an idle slot — its previous submission is known
@@ -999,33 +965,48 @@ impl Backend for VulkanBackend {
                 dev.cmd_draw(cmd, 6, 1, 0, 0);
             }
             dev.cmd_end_render_pass(cmd);
-            // Scanout mode: one transfer copy moves the damage
-            // from the VRAM color attachment into the CRTC's
-            // dumb BO — every byte crosses PCIe exactly once,
-            // instead of every draw pass touching host memory.
-            // Without scanout the drain fills the readback the
-            // CPU-copy present then pushes into the dumb BO.
-            match self.scan.as_mut() {
-                Some(scan) => scanout::record_scan_copy(
-                    dev,
-                    cmd,
-                    self.target.color.image,
-                    &mut scan[self.cur],
-                    w,
-                    h,
-                    cover_clip,
-                ),
-                None => self.drain.record(
-                    dev,
-                    cmd,
+            // The drain copies the damage region out of the VRAM
+            // color attachment into this parity's destination —
+            // the imported scanout BO when the ring is live (the
+            // frame lands in scanout memory GPU-side, no CPU
+            // byte ever moves), otherwise the readback buffer
+            // the cpu-copy present pushes into the dumb BO.
+            let (ds, dst_buf, stride) = if scanout_on {
+                let imp = &self.scanout[self.cur];
+                (imp.ds, imp.buf, imp.stride_px)
+            } else {
+                (
                     self.drain_ds[self.cur],
-                    self.target.color.image,
                     self.target.readbacks[self.cur].buf,
                     w,
-                    h,
-                    cover_clip,
-                ),
-            }
+                )
+            };
+            // Clip discipline differs fundamentally by path.
+            // Copy path: the readback is a scratchpad — only the
+            // damage region is ever read out of it, and the ONE
+            // dumb BO accumulates across frames, so clipping is
+            // correct and saves the CPU megabytes. Direct path:
+            // EVERY ring slot is its own accumulation target —
+            // damage consumed by slot A's present never reaches
+            // slots B and C, so a clipped drain would leave each
+            // BO a patchwork of frames from different times.
+            // The drain therefore always moves the full frame
+            // into scanout memory: the scene is already fully
+            // composited in the color attachment, and a GPU-side
+            // full-frame dispatch costs a fraction of a
+            // millisecond — nothing like the CPU copy it
+            // replaces.
+            self.drain.record(
+                dev,
+                cmd,
+                ds,
+                self.target.color.image,
+                dst_buf,
+                w,
+                h,
+                stride,
+                if scanout_on { None } else { cover_clip },
+            );
             dev.end_command_buffer(cmd)?;
             comp.stat_draw_ms = comp
                 .stat_draw_ms
@@ -1158,8 +1139,21 @@ impl Backend for VulkanBackend {
         };
         self.cur = (self.cur + 1) % super::PARITIES;
         self.last_out = Some(out);
-        Ok(unsafe {
-            std::slice::from_raw_parts(self.target.readbacks[out].ptr, (w * h * 4) as usize)
+        Ok(if scanout_on {
+            Produced::Direct(out)
+        } else {
+            Produced::Pixels(self.target.readbacks[out].ptr)
         })
+    }
+
+    /// Scanout-ring import — the trait entry points delegate to
+    /// the scanout module's workhorse; failure leaves the ring
+    /// empty and the copy path in charge.
+    fn scanout_import(&mut self, bos: &[(std::os::fd::RawFd, usize, usize)]) -> bool {
+        self.scanout_import_all(bos)
+    }
+
+    fn scanout_drop(&mut self) {
+        self.scanout_destroy();
     }
 }

@@ -14,7 +14,7 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel;
 use wayland_server::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource};
 
-use super::{keymap::mods_to_xkb, now_ms, CompState, SurfaceData};
+use super::{CompState, SurfaceData};
 
 /// An active pointer grab — window move or resize. While armed,
 /// pointer motion repositions/resizes the grabbed surface instead
@@ -83,14 +83,31 @@ impl Dispatch<wl_seat::WlSeat, ()> for CompState {
             wl_seat::Request::GetKeyboard { id } => {
                 let kb = init.init::<wl_keyboard::WlKeyboard, ()>(id, ());
                 state.keyboards.push(kb.clone());
-                if let Some((fd, size)) = super::keymap::keymap_fd(&state.cfg) {
+                if let Some((fd, size)) = state
+                    .xkb
+                    .as_ref()
+                    .and_then(|x| super::keymap::keymap_fd(&x.text)) {
                     use std::os::fd::AsFd;
                     kb.keymap(wl_keyboard::KeymapFormat::XkbV1, fd.as_fd(), size);
-                    // 25 repeats/sec after 400ms — the GNOME/KDE
-                    // defaults. repeat_info exists only since
-                    // wl_keyboard v4 — sending it to an older bind
-                    // is a protocol error that kills the client.
-                    if kb.version() >= 4 {
+                    // Key repetition split by client generation
+                    // (the spec-sanctioned server-takeover model):
+                    // v10+ clients get rate 0 — "do not repeat
+                    // yourself" — and receive compositor-generated
+                    // repeats as wl_keyboard.key with the repeated
+                    // pseudo-state. Older clients cannot decode
+                    // that state, so they keep client-side repeat
+                    // at the GNOME/KDE-default 25/sec after 400ms
+                    // and the compositor sends them nothing
+                    // synthetic. Either way no client ever sees a
+                    // repeat it cannot distinguish from real
+                    // presses — the double-repeat and the
+                    // key-flutter failure modes both die here.
+                    // repeat_info exists only since wl_keyboard
+                    // v4 — sending it to an older bind is a
+                    // protocol error that kills the client.
+                    if kb.version() >= 10 {
+                        kb.repeat_info(0, 400);
+                    } else if kb.version() >= 4 {
                         kb.repeat_info(25, 400);
                     }
                     info!("keymap + repeat info sent to client");
@@ -235,7 +252,17 @@ impl CompState {
         // xdg_dialog_v1 — a modal dialog owns interaction for its
         // whole ancestor chain: focusing a parent while its modal
         // child lives lands on the dialog instead.
-        let surf = surf.map(|s| self.modal_descendant(&s).unwrap_or(s));
+        let surf = surf.map(|s| match self.modal_descendant(&s) {
+            Some(d) => {
+                tracing::info!(
+                    parent = s.id().protocol_id(),
+                    dialog = d.id().protocol_id(),
+                    "focus redirected to modal dialog"
+                );
+                d
+            }
+            None => s,
+        });
         let serial = self.next_serial_pub();
         if let Some(old) = self.kbd_focus.take() {
             if old.is_alive() {
@@ -248,11 +275,15 @@ impl CompState {
             }
         }
         if let Some(new) = &surf {
-            let (dep, lat, lck) = mods_to_xkb(self.udev_mods);
+            let (dep, lat, lck, grp) = self
+                .xkb
+                .as_ref()
+                .map(|x| x.serialize())
+                .unwrap_or((0, 0, 0, 0));
             for kb in self.keyboards.clone() {
                 if self.client_matches(new, kb.client()) {
                     kb.enter(serial, new, Vec::new());
-                    kb.modifiers(serial, dep, lat, lck, 0);
+                    kb.modifiers(serial, dep, lat, lck, grp);
                 }
             }
             self.set_tl_state(new, xdg_toplevel::State::Activated, true);
@@ -264,6 +295,20 @@ impl CompState {
             self.push_primary(new);
         }
         self.kbd_focus = surf;
+        tracing::info!(
+            surf = self
+                .kbd_focus
+                .as_ref()
+                .map(|s| s.id().protocol_id())
+                .unwrap_or(0),
+            client = self
+                .kbd_focus
+                .as_ref()
+                .and_then(|s| s.client())
+                .map(|c| self.client_name(Some(&c)))
+                .unwrap_or_else(|| "none".into()),
+            "keyboard focus moved"
+        );
         // Inhibitor state tracks focus — the newly focused
         // surface's inhibitor goes active, every other goes
         // inactive.
@@ -306,51 +351,19 @@ impl CompState {
         } else {
             return;
         }
+        // Every Activated/… transition visible in the log — the
+        // "bright in background / grey in front" desync is a
+        // state-machine question, and state changes are cheap
+        // enough to log unconditionally.
+        tracing::info!(
+            surface = ?surf.id().protocol_id(),
+            state = ?st,
+            on,
+            states = ?states,
+            "toplevel state change"
+        );
         *sd.tl_states.lock().unwrap() = states;
         crate::compositor::xdg::configure_tl(self, sd, 0, 0);
-    }
-
-    /// wl_keyboard.key to the sticky focus — repeat_tick and the
-    /// native input path share this sender.
-    pub fn send_key(&mut self, key: u32, pressed: bool) {
-        self.prune_dead();
-        // A live input-method grab eats every key before the
-        // focus surface sees it — the IM composes the text.
-        if self.im_key(key, pressed) {
-            return;
-        }
-        let focus = self.kbd_focus.clone();
-        if let Some(surf) = focus {
-            let serial = self.next_serial_pub();
-            let st = if pressed {
-                wl_keyboard::KeyState::Pressed
-            } else {
-                wl_keyboard::KeyState::Released
-            };
-            for kb in self.keyboards.clone() {
-                if self.client_matches(&surf, kb.client()) {
-                    kb.key(serial, now_ms(), key, st);
-                }
-            }
-        }
-    }
-
-    /// Modifier mask changed → wl_keyboard.modifiers to the focus.
-    /// Clients need this to evaluate Ctrl+C/Shift+click themselves.
-    pub(crate) fn push_modifiers(&mut self) {
-        if self.im_modifiers() {
-            return;
-        }
-        let Some(surf) = self.kbd_focus.clone() else {
-            return;
-        };
-        let serial = self.next_serial_pub();
-        let (dep, lat, lck) = mods_to_xkb(self.udev_mods);
-        for kb in self.keyboards.clone() {
-            if self.client_matches(&surf, kb.client()) {
-                kb.modifiers(serial, dep, lat, lck, 0);
-            }
-        }
     }
 
     /// Relative pointer motion from libinput — `dx`/`dy` are the

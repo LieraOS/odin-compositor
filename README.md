@@ -10,10 +10,12 @@ management and friends — are public Wayland protocol
 specifications Odin speaks itself, not wlroots library code.)
 
 > **Status: experimental.** Odin runs real Wayland and X11
-> clients on real hardware — but it is an evolving codebase,
-> not a daily driver. Expect rough edges, unhandled corner
-> cases and breaking changes. See `TODO.md` for the honest
-> list of what is done and what is not.
+> clients on real hardware and is daily-driven by its author
+> — browser, Discord, Steam games, the whole chain. It is
+> still an evolving codebase: expect rough edges, unhandled
+> corner cases and breaking changes, especially on hardware
+> and workflows the author does not use. See `TODO.md` for
+> the honest list of what is still open; the implementation history lives in the git log.
 
 > **Tested hardware: NVIDIA** (proprietary driver, 580.x
 > series). The renderer uses no vendor-specific Vulkan
@@ -32,12 +34,29 @@ output, floating on the right](docs/screenshot.png)
   libseat/seatd, no parent compositor required; can sit on a
   second VT next to an existing session
 - **Vulkan renderer** — per-surface damage tracking, retained
-  rendering, zero-copy scanout: the CRTC page-flips the
-  renderer's own GPU images directly, and a lone fullscreen
-  dmabuf client flips its buffer to the display with no
-  compositing at all; CPU fallback when no GPU path exists
-  (the OpenGL ES slot in the cascade is reserved but not yet
-  implemented)
+  rendering, zero-copy presentation: the CRTC page-flips the
+  renderer's own GPU images directly, no blit in between.
+  Client-buffer direct scanout engages opportunistically,
+  per frame: when a lone fullscreen dmabuf client covers the
+  whole output, its own buffer page-flips straight to the
+  CRTC — no render, no upload, no readback in between. The
+  candidacy is strict (topmost scene item, exactly
+  mode-sized, alpha 1.0, XR24/AR24, and content provably
+  opaque — a translucent pixel would scan out black), and
+  wl_buffer releases anchor per-buffer on scanout completion,
+  so the client can never recycle memory the CRTC still
+  scans. Any mismatch falls back to compositing on the next
+  frame. CPU fallback when no GPU path exists
+- **Frame pacing** — buffer releases anchor on GPU render
+  completion with fence-ordinal bookkeeping across every
+  retirement path, the modern `wp_fifo`/`wp_commit_timing`
+  pacing pair for mesa/gamescope-class clients, and a
+  release drain bounded at 250 ms even when nothing damages
+- **Protocol-correct input** — implicit button grabs anchor
+  drags to their client until release, popup grabs confine
+  menu routing the way GTK and Qt build on, spec-correct
+  positioner math in the right coordinate frames — verified
+  against live wire captures of real toolkits
 - **Own XWM** — XWayland clients are first-class citizens:
   windowing, focus, override-redirects, EWMH basics and
   clipboard bridging in both directions
@@ -46,20 +65,25 @@ output, floating on the right](docs/screenshot.png)
   mode, switchable live without a restart; a window dragged
   across monitors adopts the destination's policy; fullscreen
   clients always bypass the grid
-- **Spatial 3D mode** — a navigable 3D world per output:
-  windows stand as billboards along a street with a
-  perspective floor grid; the camera flies via scroll, drag,
+- **Spatial 3D mode** — a navigable city per output: windows
+  stand as towers along a street, every storage location of
+  the machine becomes a building of its own — home, the root
+  filesystem, every mounted drive, a USB stick the moment it
+  is plugged in — and external tools push their own scene
+  objects over D-Bus. The camera flies via scroll, drag,
   touch gestures or keys — see [Spatial mode](#spatial-mode)
 - **D-Bus settings channel** — `org.liera.Odin` on the session
   bus exposes layout policies, the output map and the whole
   spatial parameter tree to shells and settings tools
 - **Workspaces** — i3 model: workspaces own outputs, windows
   own workspaces
-- **~45 Wayland protocols** — layer-shell, session-lock,
-  screencopy and image-copy-capture, explicit sync via
-  drm-syncobj, output management, IME, tablet input and more:
-  see [PROTOCOLS.md](PROTOCOLS.md) for the full list with
-  implementation notes
+- **Roughly 50 Wayland protocols** — layer-shell,
+  session-lock, screencopy and image-copy-capture, explicit
+  sync via drm-syncobj, the fifo/commit-timing pacing pair,
+  DRM leasing for VR, security contexts, output management,
+  IME, tablet input and more: see
+  [PROTOCOLS.md](PROTOCOLS.md) for the full list with
+  implementation notes and honest verification status
 - **Hardware cursor plane** — pointer motion is a
   `MOVE_CURSOR` ioctl, not a composite; drivers without a
   cursor plane fall back to the software cursor automatically
@@ -134,7 +158,7 @@ Useful to know up front:
   terminal of choice
 - **Autostart:** `~/.config/odin/autostart` runs one shell
   command per line once the session is up (panels, wallpaper,
-  session components). `odin -S "<command>"` is the
+  session components). `odin-compositor -S "<command>"` is the
   command-line equivalent
 - **Logs:** `~/.local/state/odin/` — `odin.log` plus
   `stderr.log` for client output; check these first when
@@ -147,18 +171,37 @@ libseat arbitrates the devices. Or run it nested as a window:
 
 ```sh
 # Nested inside a running Wayland session:
-ODIN_BACKEND=nested ./target/release/odin
+ODIN_BACKEND=nested ./target/release/odin-compositor
 
 # Scripted self-test — spawns real clients, drives input,
 # dumps the composed frame for pixel checks:
-ODIN_BACKEND=nested ODIN_NESTED_TEST=1 ./target/release/odin
+ODIN_BACKEND=nested ODIN_NESTED_TEST=1 ./target/release/odin-compositor
 
 # Verify Vulkan device/context on this machine:
-./target/release/odin --vk-probe /dev/dri/card1
+./target/release/odin-compositor --vk-probe /dev/dri/card1
 
 # Full pipeline test — upload, draw, readback, pixel check:
-./target/release/odin --vk-render-test /dev/dri/card1
+./target/release/odin-compositor --vk-render-test /dev/dri/card1
 ```
+
+The nested harness is the regression backbone — scripted
+clients against the real protocol implementation, pixel
+dumps and protocol assertions per battery:
+
+| `ODIN_NESTED_TEST` | What it exercises |
+|--------------------|-------------------|
+| `1` | Main battery: xdg-shell lifecycle, layer-shell smoke, pointer constraints/relative motion, foreign-toplevel ops, drag & drop, workspaces, keyboard-shortcuts-inhibit, X11 windows — with scripted input on a fixed tick schedule and PPM frame dumps |
+| `subvideo` | Firefox-shaped pacing reproduction: synced subsurfaces, frame callbacks, three-buffer pools — asserts commits/callbacks/releases stay in lockstep with zero dirty reuse |
+| `csdedge` | Client-decorated edge cases including cursor hiding |
+| `xev` | Input delivery verification against a real xev client |
+
+Beyond the batteries, `examples/` carries 20 scripted
+protocol test clients — `fifo_proto_test` (fifo +
+commit-timing end-to-end), `dnd_proto_test` (drag & drop),
+`secctx_proto_test` (security contexts), `warp_proto_test`,
+`lease_proto_test`, `ws_proto_test`, `dmabuf_proto_test`
+and friends — each verifying its protocol through the wire
+against a live compositor instance.
 
 ## Configuration
 
@@ -195,6 +238,7 @@ compositor, not a shell. It grows as real needs show up:
 | `spawn <command>` | Launch a client (inherits `WAYLAND_DISPLAY`, and `DISPLAY` once Xwayland is up) |
 | `cycle-focus` | Cycle keyboard focus through windows |
 | `close` | Ask the focused window to close (default `Super+Q`; in the city its tower disappears) |
+| `zoom-spatial` | The spatial door (default `Ctrl+Esc`): enter the tower under the pointer — keyboard follows — or step back out into the city |
 | `toggle-layout` | Flip the pointer's output between floating and tiling |
 | `ws-<n>` | Switch the output under focus to workspace `n` (1–9) |
 | `mv-<n>` | Send the focused window to workspace `n` (1–9) |
@@ -206,11 +250,41 @@ one `spawn <command>` away from your favourite tool.
 
 ## Spatial mode
 
-The third layout policy turns an output into a navigable 3D
-world: a sky, a perspective floor grid receding to the
-horizon, and every toplevel window standing as a billboard
-along a street — popups and subsurfaces ride their parent's
-billboard. Switch per output at runtime over D-Bus:
+The third layout policy turns an output into a navigable
+city: a sky, a perspective floor grid receding to the
+horizon, and a street the camera flies down.
+
+**Windows are towers.** Every toplevel becomes a building
+whose four outer walls carry the window's pixels — each
+wall readable from outside, never mirrored, so wherever you
+stand you meet the same picture. The footprint is a square
+as wide as the window, the height follows the window's
+height, and the client is configured to its tower's
+proportions at birth so nothing is ever stretched. Towers
+alternate left and right along the street, the frontmost
+window standing nearest; popups and subsurfaces hug their
+parent's face.
+
+**Storage is architecture.** A watcher turns the machine's
+real storage locations into buildings of their own: the
+home directory is a tower, the root filesystem is a tower,
+every mounted drive is a tower — and a plugged USB stick
+appears as a tower the moment the system mounts it and
+vanishes the moment it is gone. These data towers draw as
+translucent boxes with crossed wireframe edge ribbons,
+fed from `/proc/mounts` — the kernel's truth, no udev
+subscription to miss.
+
+**The city is extensible.** External programs push their
+own scene objects over D-Bus — `SetSceneProp(id, …)` with
+position, extents, color and edge style, `RemoveSceneProp`
+clears. The compositor never asks what a prop means; it
+draws it, picks it, and when the user clicks one it reports
+the id back as a `PropActivated` signal — the provider
+decides what activation means. Docks, filesystem browsers
+and dashboards build on this.
+
+Switch per output at runtime over D-Bus:
 
 ```sh
 busctl --user call org.liera.Odin /org/liera/Odin \
@@ -226,9 +300,10 @@ busctl --user call org.liera.Odin /org/liera/Odin \
 | Right-drag on empty scene space | Swipe-fly through the city — pull down to fly forward, sideways to strafe (`camera.swipe` tunes the rate). Inside the city the right button belongs to the camera: the desktop context menu does not exist there |
 | Two fingers (touchscreen) | Pinch flies, midpoint drag orbits |
 | `W` + arrows / `PgUp`/`PgDn` | Keyboard fallback: fly/turn/raise |
-| Click / tap a billboard | Focus the window; typing reaches the client |
+| Click / tap a tower | Focus the window; typing reaches the client |
+| Click a prop | Emits `PropActivated` on the bus — never window input |
 
-The ownership rule: billboards, panels and menus keep their
+The ownership rule: towers, panels and menus keep their
 input — scrolling over a window is window scrolling. Empty
 scene space (sky, floor, the desktop backdrop) belongs to the
 camera.
@@ -248,9 +323,10 @@ in 2D goes to another workspace.
 
 Scene and camera parameters are runtime-tunable over the same
 bus — `scene.bg`, `camera.fov`,
-`camera.orbit`, `camera.scroll`, `camera.pinch`,
-`camera.pitch`, `camera.yaw`, `street.width`,
-`street.spacing`, `grid.color`, `grid.step` and friends:
+`camera.orbit`, `camera.scroll`, `camera.swipe`,
+`camera.pinch`, `camera.pitch`, `camera.yaw`, `street.width`,
+`street.spacing`, `tower.width`, `tower.height`,
+`grid.color`, `grid.step` and friends:
 
 ```sh
 busctl --user call org.liera.Odin /org/liera/Odin \
@@ -261,17 +337,20 @@ busctl --user call org.liera.Odin /org/liera/Odin \
 
 | Module | Responsibility |
 |--------|----------------|
-| `src/compositor/` | Wayland protocol implementation: globals, surface lifecycle, layer-shell, seat input, pointer extensions, cursor shapes, clipboard, rendering order, window operations |
-| `src/compositor/spatial/` | The 3D world: scene graph, camera math, ray picking, touch/pointer camera gestures, CPU rasterizer |
-| `src/compositor/settings.rs`, `src/dbus.rs` | The `org.liera.Odin` session-bus service — policy/param reads over a published snapshot, writes queued for frame-tick apply |
+| `src/compositor/` | Wayland protocol implementation: globals, surface lifecycle, grabs and popup routing, layer-shell, seat input, pointer extensions, cursor shapes, clipboard, rendering order, window operations |
+| `src/compositor/release.rs`, `backpressure.rs`, `starve_scan.rs` | Buffer lifecycle: release anchoring on GPU render completion, fence-ordinal bookkeeping, client backpressure and starvation detection |
+| `src/compositor/spatial/` | The city: scene generation (windows as towers), the mount watcher that turns storage locations into buildings, D-Bus props, camera math and drive, ray picking, gestures, CPU rasterizer |
+| `src/compositor/settings.rs`, `src/dbus.rs` | The `org.liera.Odin` session-bus service — policy/param reads over a published snapshot, writes queued for frame-tick apply, `PropActivated` signalling |
 | `src/wm.rs` | Layout policies and output layout (floating, master/stack tiling, spatial, primary output) |
-| `src/backend/` | Platform side: DRM/KMS outputs, libinput, event loop, GPU probing, nested backend |
-| `src/renderer/` | Swappable render backends: `vulkan/` (primary), `gles/` (reserved, unimplemented), `cpu/` (fallback) |
+| `src/backend/` | Platform side: DRM/KMS outputs (atomic commit path), libinput, event loop, GPU probing, nested backend, nested selftest harness |
+| `src/renderer/` | Swappable render backends: `vulkan/` (primary), `cpu/` (fallback) |
+| `src/scanout.rs`, `src/backend/direct.rs` | Client direct-scanout candidacy and engagement — opportunistic per frame, with the opaqueness proof in `src/compositor/opaque_cover.rs` |
 | `src/xwm/` | X window manager for XWayland: connection handshake, event dispatch, EWMH, selection bridging, X socket lifecycle |
 | `src/session.rs` | Seat/VT management via libseat |
 | `src/xcursor.rs`, `src/cursor.rs` | XCursor theme loading and the software pointer cursor |
 | `src/config.rs` | Keybinding and settings parser |
 | `src/log.rs` | Persistent tracing to `~/.local/state/odin/` |
+| `examples/` | 20 scripted protocol test clients plus virtual-input injection tools — the verification surface |
 | `shaders/` | Shader sources, compiled by `build.rs` |
 
 Renderer selection is per output: Vulkan first, CPU when no
@@ -279,20 +358,29 @@ GPU path exists.
 
 ## Roadmap
 
-The full status lives in `TODO.md` / `TODO_de.md` — done,
-open and known issues. The short version of what is still
-ahead:
+The full status lives in `TODO.md` / `TODO_de.md` — open
+defects, pending verifications, the sequenced roadmap. The
+short version of what is still ahead:
 
-- OpenGL ES fallback backend (slot exists; reports unavailable)
-- DMABUF screencopy path (SHM capture exists)
-- Output-management follow-ups (adaptive sync, primary
-  selection on the output manager)
+- **Client direct scanout maturity** — engagement is live
+  since the lifetime rework (per-buffer release anchoring,
+  opaqueness proof); what still separates it from wlroots
+  maturity is the 30-frame dmabuf-feedback debounce that
+  steers clients into scanout-compatible allocations instead
+  of discovering candidacy mismatch frame by frame
+- Output-management follow-ups: real DRM re-modeset on apply,
+  hotplug events, live primary selection on the output
+  manager (adaptive sync is already probe-driven — enabled
+  end-to-end on amdgpu/i915, honestly refused where the
+  driver lacks the property)
 - XWayland XTEST via libei
-- Broader automated coverage beyond the nested and Vulkan
-  self-tests
-- Real-session validation — Odin is verified through nested
-  self-tests and instrumented runs, not yet by years of daily
-  use
+- ext_transient_seat (needs the multi-seat refactor),
+  color management/HDR
+- OpenGL ES fallback backend — returns only if real
+  no-Vulkan hardware shows up
+- Multi-year validation — Odin is verified through nested
+  self-tests, 20 protocol test clients and the author's
+  daily use, not yet by years of it
 
 ## Goals
 
@@ -306,8 +394,12 @@ ahead:
   end to end — which is also why bugs get fixed here instead
   of reported upstream.
 - **Performance as a feature** — Vulkan-first rendering,
-  direct scanout, damage-driven frame pacing, zero-copy paths
-  wherever the hardware allows them.
+  damage-driven frame scheduling, release anchoring that
+  never starves a client pool, zero-copy paths wherever the
+  hardware allows them — and the discipline to gate every
+  one of them behind a proven invariant: direct scanout
+  engages only when pixel-identical output is guaranteed,
+  not whenever it merely looks likely.
 
 ## License
 

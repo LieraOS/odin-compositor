@@ -13,15 +13,32 @@ Live-Session.
 ## Core-Shell
 
 - **xdg-shell (xdg_wm_base v6)** — Toplevels mit State
-  (aktiviert/maximiert/Vollbild), `xdg_popup`-Menüs via
-  `xdg_positioner`, korrekter SHM-Buffer-Lebenszyklus
-  (`wl_buffer.release`, reine Damage-Commits behalten den
-  gezeigten Buffer); `configure_bounds` meldet das nutzbare
-  Output-Rechteck des Fensters, `wm_capabilities` die ehrliche
-  Liste (maximieren/Vollbild/minimieren — kein Fenstermenü),
+  (aktiviert/maximiert/Vollbild), korrekter SHM-Buffer-
+  Lebenszyklus (`wl_buffer.release`, reine Damage-Commits
+  behalten den gezeigten Buffer); `configure_bounds` meldet
+  das nutzbare Output-Rechteck des Fensters,
+  `wm_capabilities` die ehrliche Liste
+  (maximieren/Vollbild/minimieren — kein Fenstermenü),
   der `suspended`-State markiert unsichtbare/minimierte
   Toplevels und `set_minimized` steuert den echten
-  Iconify-Pfad
+  Iconify-Pfad.
+  `xdg_popup`-Menüs folgen der Spezifikation wörtlich: Die
+  Positioner-Mathematik ist gravity-korrekt im Window-
+  Geometry-Rahmen des Elternfensters (bewiesen gegen GTK-
+  Wire-Mitschnitte — eine horizontale Gravity-Inversion
+  platzierte einst jedes Menü seine eigene Breite zu weit
+  links), Popup-Grabs beschränken das Pointer-Routing für
+  die Lebensdauer des Menüs auf den besitzenden Client
+  (während ungegrabbte Tooltip-Popups das Routing nie
+  beeinflussen), Press-Drag-Release-Menünavigation löst die
+  impliziten und Popup-Grab-Ebenen korrekt auf,
+  verschachtelte Popups lösen Positionen durch die volle
+  Elternkette auf (Untermenüs landen neben ihrem Elternmenü,
+  auf dem richtigen Monitor), `reposition` implementiert den
+  vollständigen repositioned+configure-Handshake, Hitboxen
+  folgen der live Buffer-Größe statt der Erstellungsgröße,
+  und ein Menü, das unter dem ruhenden Zeiger aufgeht,
+  besitzt den Fokus ab seinem ersten Frame
 - **`wlr-layer-shell` v4** — Panels, Hintergründe, Launcher,
   Benachrichtigungen: Anker, Ränder, Exclusive-Zonen und
   -Kanten, Tastatur-Interaktivität, Configure/Ack-Handshake,
@@ -49,8 +66,21 @@ Live-Session.
 
 - **Seat-Input** — Pointer Motion/Buttons/Axis mit
   `wl_pointer.frame`, Click-to-Focus, Move/Resize-Grabs;
-  Tastatur mit Keymap, Live-Modifikatoren und Repeat-Info
-  (versionsgestuft für ältere Client-Binds)
+  implizite Tasten-Grabs verankern den Event-Strom an der
+  gedrückten Surface bis zum finalen Release (Scrollbars,
+  Slider und Textauswahlen verlieren ihr Release nie, selbst
+  wenn der Zeiger mitten im Drag das Fenster verlässt), mit
+  sauberem Grab-Abbau, wenn eine Surface mitten im Grab
+  stirbt; Tastatur mit Keymap, Live-Modifikatoren und
+  Repeat-Info (versionsgestuft für ältere Client-Binds)
+- **`wp_pointer_warp_v1`** — clientangeforderte Zeiger-
+  Repositionierung: Spiele warpen den Cursor zu ihrem
+  Anker. Die Serial muss eine echte, dem Client erteilte
+  Enter-Serial sein, das Ziel muss innerhalb der Surface
+  liegen, und der Warp wird honoriert, wenn die Surface den
+  Pointer-Fokus oder einen impliziten Grab hält — End-to-End
+  durch einen skriptgesteuerten Protokoll-Testclient
+  verifiziert
 - **`zwp_relative_pointer_v1`** — rohe, unbeschleunigte Deltas
   für Spiele neben dem beschleunigten Paar
 - **`zwp_pointer_constraints_v1`** — Pointer-Lock und Confine
@@ -125,6 +155,21 @@ Live-Session.
   ASYNC_PAGE_FLIP auf dem DRM-Pfad mit Treiber-Fallback
 - **`wp_presentation`** — pro-Surface Present-Feedback mit
   echten Zeitstempeln, Refresh-Intervall und Sequenznummern
+- **`wp_fifo_v1`** — Display-Refresh-Bereitschaftsbedingungen:
+  `set_barrier`/`wait_barrier` begrenzen eine Surface auf
+  ein Content-Update pro Refresh-Zyklus ohne die Round-Trip-
+  Latenz der wl_surface.frame-Callbacks. Requests reiten als
+  double-buffered State auf dem Commit, die Barriere latcht
+  beim ersten Present danach, und gehaltene Attaches landen
+  über dieselbe Stash-Disziplin wie der Sync-Fence-Pfad
+- **`wp_commit_timing_v1`** — clientseitige Ziel-Zeitstempel
+  („präsentiere so nah wie möglich an, aber nicht vor T")
+  auf CLOCK_MONOTONIC — derselben Uhr, die wp_presentation
+  bewirbt; Zukunfts-Zeitstempel halten den Attach, bis die
+  Präsentationsuhr sie passiert. Das fifo/commit-timing-
+  Paar ist der moderne mesa/gamescope-Pacing-Pfad — beide
+  End-to-End durch einen skriptgesteuerten Protokoll-
+  Testclient verifiziert
 - **`zwp_idle_inhibit_manager_v1`** — pro-Surface Idle-
   Inhibition
 - **`ext_idle_notifier_v1`** — Idle/Resumed-Benachrichtigungen
@@ -178,3 +223,24 @@ Live-Session.
   Id/Name/Koordinaten/Capabilities/State, Activate + Assign
   gebündelt per `commit`, Live-Diffs nach compositorseitigen
   Wechseln — mit ws_proto_test verifiziert
+- **`wp_security_context_v1`** — Sandbox-Engine-Sicherheits-
+  kontexte: Die Engine übergibt einen bereits gebundenen
+  Listening-Socket, Clients, die darüber verbinden, tragen
+  sandbox_engine/app_id/instance_id-Metadaten für die
+  gesamte Lebensdauer der Verbindung. Write-once-Felder,
+  One-Shot-Commit, das Listening-Socket-Erfordernis und das
+  Nesting-Verbot werden spec-konform durchgesetzt — durch
+  die Leitung mit einem skriptgesteuerten Sandbox-Engine-
+  Testclient verifiziert
+- **`wp_drm_lease_v1`** — DRM-Leasing für VR-Compositoren
+  (Monado, SteamVR) und Clients, die einen Connector direkt
+  ansteuern: Das Device-Global gibt das Card-FD plus ein
+  Connector-Objekt pro leasbarem Connector heraus, gewährte
+  Leases bekommen lease_fd einmal, abgelehnte bekommen
+  finished; die Lebensdauer des Objekts ist die
+  Lebensdauer des Lease — Destroy oder Client-Tod reiht ein
+  Revoke ein, und die CRTC eines verleasten Connectors
+  bleibt unangetastet. Die Protokollschicht reiht Submits/
+  Revokes auf den Backend-Tick, statt selbst ioctls zu
+  rufen — durch einen skriptgesteuerten Protokoll-
+  Testclient verifiziert

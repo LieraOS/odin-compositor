@@ -276,16 +276,6 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
             // Spatial camera — held nav keys integrate into
             // eye/yaw/pitch once per tick; movement damages.
             state.comp.spatial_tick();
-            // Publish which outputs scan a client buffer
-            // directly — the release drain picks the strict
-            // scanout anchor for exactly those, everything else
-            // releases on GPU render completion.
-            state.comp.direct_scanouts = state
-                .outputs
-                .iter()
-                .filter(|o| o.direct_buf.is_some())
-                .map(|o| o.name.clone())
-                .collect();
             // Wire the scanout-share capture channel: outputs
             // are constructed before the compositor exists, so
             // register() at scanout setup time ran against a
@@ -298,7 +288,9 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
                 if out.scanout_share.is_none() {
                     out.scanout_share = Some(state.comp.scanout_share.clone());
                 }
-                if out.scan_maps.len() == 3 {
+                let has_scanout_mem =
+                    !out.map_ptr.is_null() || !out.scanout_ring.is_empty();
+                if has_scanout_mem {
                     let missing = out
                         .scanout_share
                         .as_ref()
@@ -306,7 +298,6 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
                         .unwrap_or(false);
                     if missing {
                         super::scanout_share::register(out);
-                        super::scanout_share::note_scanned(out);
                     }
                 }
             }
@@ -376,6 +367,12 @@ pub fn build(state: &mut CompState) -> Result<(EventLoop<'static, CompState>, Lo
                         continue;
                     }
                     out.flip_pending = None;
+                    // Scanout bookkeeping: the pending flip is on
+                    // the CRTC now — its slot becomes the scanning
+                    // one, freeing the BO it replaced for the drain.
+                    if let Some(idx) = out.scanout_pending.take() {
+                        out.scanout_scanning = Some(idx);
+                    }
                     // The completed flip IS the release anchor —
                     // the frame it replaced just left the CRTC.
                     state.comp.note_flip_landed(&out.name);

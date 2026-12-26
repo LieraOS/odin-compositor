@@ -114,13 +114,27 @@ impl SyncPoint {
     }
 
     /// Non-blocking check — is this point's fence signaled?
-    /// `Ok(true)` ready, `Ok(false)` still in flight, `Err`
-    /// the fd/handle died (callers treat as ready-fail:
-    /// never hold a buffer hostage to a broken fence).
+    /// Errno semantics measured on the live NVIDIA driver:
+    /// success means signaled; ETIME the fence is materialized
+    /// and still in flight; EINVAL no fence was submitted to
+    /// the point yet (both correctly "not ready" — a later tick
+    /// re-checks). EVERY other error (ENOENT dead handle, EIO,
+    /// driver faults) means the point can never signal — the
+    /// check fails OPEN and reports ready, because holding a
+    /// buffer hostage to a dead fence wedges the client pool
+    /// forever. Never invert this discipline.
     pub fn signaled(&self) -> bool {
-        DevFd(self.fd.as_fd())
-            .syncobj_timeline_wait(&[self.handle], &[self.point], 0, false, false, false)
-            .is_ok()
+        match DevFd(self.fd.as_fd()).syncobj_timeline_wait(
+            &[self.handle],
+            &[self.point],
+            0,
+            false,
+            false,
+            false,
+        ) {
+            Ok(_) => true,
+            Err(e) => !matches!(e.raw_os_error(), Some(libc::ETIME) | Some(libc::EINVAL)),
+        }
     }
 
     /// Signal the point — our side telling the client the
@@ -142,16 +156,12 @@ pub enum SyncWait {
 
 /// A committed attach held back until its fence signals — the
 /// buffer plus its wait, and the release point that activates
-/// the moment it lands on-screen.
+/// the moment it lands on-screen. Stashes queue per surface —
+/// see `sync_wait.rs` for the landing discipline.
 pub struct SyncStash {
     pub buf: wl_buffer::WlBuffer,
     pub wait: SyncWait,
     pub rel: Option<SyncPoint>,
-    /// Frame ticks this stash sat unsignaled — a wedge here
-    /// freezes the surface on its last applied buffer while
-    /// every other client keeps presenting, so staleness is
-    /// logged instead of silently starving the window.
-    pub waited: u32,
 }
 
 /// Manager dispatch — object factory for timelines and the

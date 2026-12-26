@@ -32,6 +32,10 @@ const MOD_LINEAR: u64 = 0;
 pub(crate) struct ClientFb {
     /// wl_buffer object id — cache key, matches `WlBuffer::id`.
     buf_id: ObjectId,
+    /// The buffer object itself — object ids are reusable after
+    /// destruction, so aliveness is the only trustworthy proof
+    /// that this entry still describes the memory its key names.
+    buf: wayland_server::protocol::wl_buffer::WlBuffer,
     gem: drm::buffer::Handle,
     fb: drm::control::framebuffer::Handle,
 }
@@ -109,32 +113,26 @@ impl Output {
         comp: &mut crate::compositor::CompState,
         _input: &mut input::Libinput,
     ) -> bool {
-        // Temporarily disabled — the engagement flapped on the
-        // live desktop (four enter/exit cycles in 120 ms) and
-        // at least once left the CRTC scanning memory the client
-        // had already recycled: black output until unrelated
-        // damage forced a composite. The mechanism needs the
-        // release-anchoring audit in the nested harness before
-        // it may engage again; compositing is the correct and
-        // stable path until then.
-        if true {
-            return false;
-        }
         if self.direct_dead {
             comp.direct_scan_note(self.origin.0, self.origin.1, "blocked: direct_dead latched");
             return false;
         }
         // The software cursor composites into the frame — direct
-        // scanout would freeze it, so while the pointer sits on
-        // THIS output the hardware plane must own it. A pointer
-        // living on another output needs nothing here.
+        // scanout would freeze it, so while a DRAWN pointer sits
+        // on THIS output the hardware plane must own it. A hidden
+        // cursor (games hide it for mouse-look, exactly the
+        // scanout use case) composites nothing and blocks nothing;
+        // a pointer living on another output needs nothing either.
+        // The visibility test mirrors the composite path's own
+        // skip rule, so the two never disagree.
         let (mw0, mh0) = self.mode.size();
         let (px, py) = (comp.ptr_pos.0 as i32, comp.ptr_pos.1 as i32);
         let cursor_here = px >= self.origin.0
             && px < self.origin.0 + mw0 as i32
             && py >= self.origin.1
             && py < self.origin.1 + mh0 as i32;
-        if cursor_here && !self.hwcursor.active {
+        let cursor_drawn = !(comp.cursor_hidden.is_some() && comp.cursor_img.is_none());
+        if cursor_here && cursor_drawn && !self.hwcursor.active {
             comp.direct_scan_note(self.origin.0, self.origin.1, "blocked: cursor here, hwcursor inactive");
             return false;
         }
@@ -163,7 +161,7 @@ impl Output {
         };
         // Extract the dmabuf descriptor + buffer identity from
         // the surface's shown buffer.
-        let (buf_id, dma) = {
+        let (buf, dma) = {
             let sd = match surf.data::<crate::compositor::SurfaceData>() {
                 Some(sd) => sd,
                 None => return false,
@@ -179,7 +177,7 @@ impl Output {
                 return false;
             };
             (
-                buf.id(),
+                buf.clone(),
                 (
                     dma.fd.as_raw_fd(),
                     dma.offset,
@@ -189,9 +187,17 @@ impl Output {
                 ),
             )
         };
+        let buf_id = buf.id();
         // Same buffer on the CRTC: in-place damage already
-        // reaches the screen — just pace the client.
-        if self.direct_buf.as_ref() == Some(&buf_id) {
+        // reaches the screen — just pace the client. The stored
+        // object must be ALIVE for this match: object ids can be
+        // reused after destruction, so a bare id match could
+        // confuse a recycled id with the memory actually scanned.
+        if self
+            .direct_buf
+            .as_ref()
+            .is_some_and(|b| b.is_alive() && b.id() == buf_id)
+        {
             let _ = comp.present_damage();
             comp.presented_sweep = comp.sweep_no;
             comp.frame_done(&self.name);
@@ -199,7 +205,7 @@ impl Output {
         }
         // Import cache lookup — games triple-buffer, so keep a
         // handful of entries and let eviction handle churn.
-        let fb = match self.client_fb(buf_id.clone(), dma, w, h) {
+        let fb = match self.client_fb(&buf, dma, w, h) {
             Some(fb) => fb,
             None => return false,
         };
@@ -230,9 +236,24 @@ impl Output {
             return false;
         }
         self.direct_flip_fails = 0;
-        self.direct_buf = Some(buf_id.clone());
+        // Scanout lifetime anchoring — BEFORE touching direct_buf:
+        // record which client buffer this flip puts on the CRTC.
+        // The record is what holds wl_buffer.release back until a
+        // REPLACING flip completes; the scanout mode ending in
+        // between must not matter, because the CRTC does not care
+        // what mode the compositor is in. Called after the offer
+        // so the modeset bookkeeping inside the flip path cannot
+        // clear the record again. A no-op offer (fb unchanged)
+        // re-records the same buffer with a fresher sweep — the
+        // record then lives slightly longer than strictly needed,
+        // which is the safe direction.
+        comp.note_scanout_flip(&self.name, buf_id.clone());
+        let entering = self.direct_buf.is_none();
+        self.direct_buf = Some(buf.clone());
         super::scanout_share::note_direct(self);
-        tracing::info!(output = %self.name, "client direct scanout: fullscreen surface owns the CRTC");
+        if entering {
+            tracing::info!(output = %self.name, "client direct scanout: fullscreen surface owns the CRTC");
+        }
         comp.presented_sweep = comp.sweep_no;
         comp.frame_done(&self.name);
         true
@@ -244,12 +265,35 @@ impl Output {
     /// the CRTC may still be scanning (`last_fb`).
     fn client_fb(
         &mut self,
-        buf_id: ObjectId,
+        buf: &wayland_server::protocol::wl_buffer::WlBuffer,
         dma: (i32, u64, u32, u64, u32),
         w: u32,
         h: u32,
     ) -> Option<drm::control::framebuffer::Handle> {
-        if let Some(e) = self.direct_fbs.iter().find(|e| e.buf_id == buf_id) {
+        let buf_id = buf.id();
+        // Sweep entries whose buffer object died — a dead object
+        // id is free for reuse, so keeping the entry risks a
+        // cache hit on entirely different memory. The fb the
+        // CRTC may still scan (`last_fb`) stays untouched either
+        // way; kernel references keep that memory valid until
+        // the replacing flip lands.
+        let mut i = 0;
+        while i < self.direct_fbs.len() {
+            if !self.direct_fbs[i].buf.is_alive()
+                && Some(self.direct_fbs[i].fb) != self.last_fb
+            {
+                let e = self.direct_fbs.remove(i);
+                let _ = self.card.destroy_framebuffer(e.fb);
+                let _ = self.card.close_buffer(e.gem);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(e) = self
+            .direct_fbs
+            .iter()
+            .find(|e| e.buf_id == buf_id && e.buf.is_alive())
+        {
             return Some(e.fb);
         }
         let (fd, offset, stride, modifier, fourcc_u32) = dma;
@@ -292,7 +336,12 @@ impl Output {
                 return None;
             }
         };
-        self.direct_fbs.push(ClientFb { buf_id, gem, fb });
+        self.direct_fbs.push(ClientFb {
+            buf_id,
+            buf: buf.clone(),
+            gem,
+            fb,
+        });
         // Bound the cache — evict entries the CRTC can no
         // longer be scanning (never `last_fb`).
         const MAX: usize = 4;

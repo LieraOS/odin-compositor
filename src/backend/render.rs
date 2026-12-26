@@ -10,7 +10,6 @@
 //! Atomic commits replace the legacy call once damage tracking
 //! lands — the buffer plumbing is identical either way.
 
-use drm::buffer::Buffer as _;
 use drm::control::Device as ControlDevice;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
@@ -147,34 +146,11 @@ pub struct Output {
     /// becomes a bare ioctl instead of a composited repaint
     /// once the driver accepts it.
     pub hwcursor: super::hwcursor::HwCursor,
-    /// DRM framebuffers wrapping the backend's exported readback
-    /// parities — a direct-scanout present flips to one of these
-    /// and skips the readback→dumb CPU copy entirely. Empty =
-    /// legacy copy path (export or FB creation failed).
-    pub(crate) scan_fbs: Vec<drm::control::framebuffer::Handle>,
-    /// The dmabuf→FB import probe ran — avoids retrying ioctls
-    /// every frame once direct scanout is known impossible.
-    pub(crate) scan_tried: bool,
-    /// The three scannable dumb BOs behind `scan_fbs` — the DRM
-    /// driver allocated them, so the CRTC accepts them by
-    /// construction; the backend's imported images render
-    /// straight into this memory.
-    pub(crate) scan_dbs: Vec<drm::control::dumbbuffer::DumbBuffer>,
-    /// CPU mappings of `scan_dbs`, index-matched — the direct
-    /// path's pixel pointer for dump/screencopy reads.
-    pub(crate) scan_maps: Vec<*mut u8>,
     /// The scanout-share bridge — capture consumers read the
-    /// GPU-rendered frames through it. Set once by main after
-    /// construction; None in nested mode (no scanout BOs there).
+    /// presented frames through it. Set once by the event loop
+    /// after construction; None in nested mode (no scanout BO
+    /// there).
     pub(crate) scanout_share: Option<crate::scanout::ScanoutShare>,
-    /// The parity a page_flip most recently targeted — pending
-    /// or freshly scanned, either way untouchable until a newer
-    /// flip replaces it. Closes the race where get_crtc still
-    /// reports the previous buffer while the flip is in flight.
-    pub(crate) flipped_parity: Option<usize>,
-    /// Consecutive scanout-invariant violation count — drives the
-    /// throttled race warning in frame().
-    pub(crate) scanout_mismatch: u32,
     /// Atomic-KMS commit state — property handles, mode blob and
     /// the primary plane, discovered once at output setup. `Some`
     /// means presents go out as nonblocking atomic commits and the
@@ -186,10 +162,13 @@ pub struct Output {
     /// direct-scanout path flips a lone fullscreen surface's own
     /// buffer straight to the CRTC, keyed by wl_buffer id.
     pub(crate) direct_fbs: Vec<super::direct::ClientFb>,
-    /// wl_buffer id currently scanned out directly — `Some`
+    /// wl_buffer currently scanned out directly — `Some`
     /// while this output presents through client buffers
-    /// instead of the composited parity/dumb path.
-    pub(crate) direct_buf: Option<wayland_server::backend::ObjectId>,
+    /// instead of the composited parity/dumb path. The object
+    /// itself is stored, not just its id: object ids can be
+    /// reused after destruction, so identity tests on scanned
+    /// memory need the object's aliveness, not the bare number.
+    pub(crate) direct_buf: Option<wayland_server::protocol::wl_buffer::WlBuffer>,
     /// Client-buffer scanout proven impossible on this output —
     /// stops the import/flip probe from spamming ioctls every
     /// frame after the first rejection.
@@ -205,6 +184,52 @@ pub struct Output {
     /// yields exactly one file per output, whichever order the
     /// outputs present in.
     pub(crate) dump_done: u64,
+    /// Direct-drain scanout ring — PARITIES dumb BOs, each
+    /// imported into the renderer as a drain target. Empty while
+    /// the single-BO cpu-copy fallback owns this output.
+    pub(crate) scanout_ring: Vec<ScanoutBo>,
+    /// Ring slot whose fb the CRTC scans right now — excluded
+    /// from drain targeting; updated when a pending flip
+    /// completes (or a modeset lands).
+    pub(crate) scanout_scanning: Option<usize>,
+    /// Ring slot a flip is in flight toward — also excluded,
+    /// because the CRTC switches to it at the next vblank.
+    pub(crate) scanout_pending: Option<usize>,
+}
+
+/// One scanout-ring slot — a dumb BO plus its framebuffer
+/// handle and persistent CPU map (capture/frame-dump read it;
+/// the composited present path never does).
+pub(crate) struct ScanoutBo {
+    pub db: drm::control::dumbbuffer::DumbBuffer,
+    pub fb: drm::control::framebuffer::Handle,
+    pub map_ptr: *mut u8,
+    pub pitch: usize,
+    /// Prime fd of the BO — kept so the scanout-share export
+    /// and re-import after modesets never re-poke the kernel.
+    #[allow(dead_code)]
+    pub prime: std::os::fd::OwnedFd,
+}
+
+impl Drop for Output {
+    /// Kernel objects die with the output — hot-unplug must not
+    /// leak GEM handles for the rest of the session. The ring
+    /// BOs, the fallback dumb BO and every leftover fb go back
+    /// to the kernel here; the renderer's imported references
+    /// hold their own dmabuf refs, so destruction order is
+    /// irrelevant to memory safety.
+    fn drop(&mut self) {
+        if let Some(fb) = self.fb.take() {
+            let _ = self.card.destroy_framebuffer(fb);
+        }
+        if let Some(db) = self.dumb.take() {
+            let _ = self.card.destroy_dumb_buffer(db);
+        }
+        for bo in self.scanout_ring.drain(..) {
+            let _ = self.card.destroy_framebuffer(bo.fb);
+            let _ = self.card.destroy_dumb_buffer(bo.db);
+        }
+    }
 }
 
 /// One frame's damage contribution — `None` marks a structural
@@ -215,13 +240,12 @@ pub(crate) type DamageSet = Option<Vec<(i32, i32, i32, i32)>>;
 /// A rendered frame waiting for its scanout copy — `frame()`
 /// stages one so the event loop can interleave an input drain
 /// between the render pass and the copy+present, the two
-/// heaviest blocking phases of a frame. `fb` is the direct-
-/// scanout framebuffer when the backend exported this parity —
-/// present() then flips instead of copying.
+/// heaviest blocking phases of a frame.
 pub(crate) struct StagedPresent {
-    pub px_ptr: *const u8,
+    /// What the backend produced — host pixels for the copy
+    /// path or a scanout-ring slot for the direct flip.
+    pub produced: crate::renderer::Produced,
     pub clip: DamageSet,
-    pub fb: Option<drm::control::framebuffer::Handle>,
     /// Damage-sequence bound of the staged pixels — the backend's
     /// `presentable_seq()` at stage time. Feeds the monotonicity
     /// guard in `present()`.
@@ -293,6 +317,18 @@ impl Output {
             let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
             self.crtc_set = false;
             self.last_fb = None;
+            // Nothing scans anything on a blanked CRTC — the
+            // ring bookkeeping must not exclude slots that are
+            // provably idle, and any in-flight flip died here.
+            self.scanout_scanning = None;
+            self.scanout_pending = None;
+            // Blanking is a synchronous modeset-class transition:
+            // nothing scans anything anymore, every pending flip
+            // died with the CRTC. Advancing the frontier here is
+            // what lets scanout-anchored releases pass instead of
+            // waiting out the 250ms wall-clock cap — there is no
+            // vblank left on a blanked output to complete them.
+            comp.note_modeset(&self.name);
             tracing::info!(output = %self.name, enabled, "output off — CRTC blanked");
         }
         if !on {
@@ -441,157 +477,28 @@ impl Output {
                 }
             };
         }
-        // Direct-scanout probe — once per output. Import
-        // direction, deliberately: the DRM driver allocates the
-        // scanout memory itself (dumb BOs are CRTC-compatible by
-        // construction — exporting host memory the other way is
-        // rejected by drivers whose display engine can't scan
-        // generic sysmem). The backend imports each BO's prime fd
-        // as a render target; on success, presents become bare
-        // page-flips and the readback→dumb CPU copy disappears.
-        if !self.scan_tried {
-            self.scan_tried = true;
-            let mut planes: Vec<crate::renderer::DmaBufPlane> = Vec::new();
-            let mut ok = true;
-            for _ in 0..3 {
-                let mut db =
-                    match self
-                        .card
-                        .create_dumb_buffer((w, h), drm::buffer::DrmFourcc::Xrgb8888, 32)
-                    {
-                        Ok(d) => d,
-                        Err(err) => {
-                            tracing::warn!(?err, "scanout dumb BO failed");
-                            ok = false;
-                            break;
-                        }
-                    };
-                let ptr = match self.card.map_dumb_buffer(&mut db) {
-                    Ok(mut m) => {
-                        let p = m.as_mut().as_mut_ptr();
-                        std::mem::forget(m);
-                        p
-                    }
-                    Err(err) => {
-                        tracing::warn!(?err, "scanout BO map failed");
-                        ok = false;
-                        break;
-                    }
-                };
-                match self
-                    .card
-                    .buffer_to_prime_fd(db.handle(), libc::O_CLOEXEC as u32)
-                {
-                    Ok(fd) => {
-                        planes.push(crate::renderer::DmaBufPlane {
-                            fd,
-                            w,
-                            h,
-                            pitch: db.pitch(),
-                        });
-                        self.scan_dbs.push(db);
-                        self.scan_maps.push(ptr);
-                    }
-                    Err(err) => {
-                        tracing::warn!(?err, "prime fd export failed");
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok && self.backend.attach_scanout(&planes) {
-                for db in &self.scan_dbs {
-                    match self.card.add_framebuffer(db, 24, 32) {
-                        Ok(fb) => self.scan_fbs.push(fb),
-                        Err(err) => {
-                            tracing::warn!(?err, "scanout fb failed");
-                            self.scan_fbs.clear();
-                            break;
-                        }
-                    }
-                }
-            }
-            if self.scan_fbs.len() == 3 {
-                tracing::info!(output = %self.name, "direct scanout: rendering into dumb BOs");
-                super::scanout_share::register(self);
-            } else {
-                // Half-built state would mislead the flip path —
-                // everything imported so far unwinds here.
-                self.scan_fbs.clear();
-                self.scan_dbs.clear();
-                self.scan_maps.clear();
-            }
-        }
-        // Parities the GPU must not touch this frame, as a
-        // bitmask: the fb the CRTC scans right now AND the fb a
-        // pending page-flip will switch to. get_crtc alone is
-        // racy — between flip submission and vblank it still
-        // reports the old buffer, so the just-flipped parity
-        // rides along explicitly. Rendering into either would
-        // write mid-scan; on drivers that serialize scanout BO
-        // writes it wedges the submission outright.
-        let mut blocked = 0u8;
-        if self.scan_fbs.len() == 3 {
-            let crtc_fb = self
-                .card
-                .get_crtc(self.crtc)
-                .ok()
-                .and_then(|i| i.framebuffer());
-            if let Some(i) = crtc_fb.and_then(|fb| self.scan_fbs.iter().position(|&f| f == fb)) {
-                blocked |= 1 << i;
-            }
-            // Invariant watchdog — the whole rotation safety rests
-            // on one assumption: with no flip in flight, the fb the
-            // CRTC scans IS scan_fbs[flipped_parity]. If the kernel
-            // reports a DIFFERENT scanout parity, rendering will
-            // target that scanned memory this very frame — the
-            // scanout race behind the wandering flicker. Throttled:
-            // one warn per output per 5 s, plus a recovery note.
-            if self.flip_pending.is_none() {
-                if let (Some(fp), Some(actual)) = (self.flipped_parity, crtc_fb) {
-                    let expected = self.scan_fbs.get(fp).copied();
-                    let actual_is_scanout = self.scan_fbs.iter().any(|&f| f == actual);
-                    if expected != Some(actual) && actual_is_scanout {
-                        let n = self.scanout_mismatch + 1;
-                        self.scanout_mismatch = n;
-                        if n == 1 || n % 60 == 0 {
-                            tracing::warn!(
-                                output = %self.name,
-                                count = n,
-                                "SCANOUT RACE: CRTC scans a parity the renderer treats as writable"
-                            );
-                        }
-                    } else if self.scanout_mismatch > 0 && expected == Some(actual) {
-                        tracing::info!(
-                            output = %self.name,
-                            "scanout parity invariant consistent again"
-                        );
-                        self.scanout_mismatch = 0;
-                    }
-                }
-            }
-            if let Some(i) = self.flipped_parity {
-                blocked |= 1 << i;
-            }
-            // A staged frame whose flip the pending gate deferred is
-            // still going to be scanned the moment its retry lands —
-            // the render pass must not pick its parity as a target,
-            // or the CRTC shows the clear color mid-draw (the red
-            // flicker). The staged fb rides along until the flip
-            // completes; only a newer staged frame replaces it.
-            if let Some(st) = &self.staged {
-                if let Some(fb) = st.fb {
-                    if let Some(i) = self.scan_fbs.iter().position(|&f| f == fb) {
-                        blocked |= 1 << i;
-                    }
-                }
-            }
-        }
+        // Scanout-ring exclusion bits for the drain target
+        // picker: the BO on the CRTC plus the one a flip is in
+        // flight toward must never be written mid-scan. A staged
+        // direct present joins the exclusion for exactly as long
+        // as it waits for its own flip — overwriting it mid-wait
+        // would put half-written memory under the CRTC the
+        // moment the retry lands.
+        let staged_idx = match &self.staged {
+            Some(st) => match st.produced {
+                crate::renderer::Produced::Direct(i) => Some(i),
+                _ => None,
+            },
+            None => None,
+        };
+        let scanout_mask = self
+            .scanout_scanning
+            .into_iter()
+            .chain(self.scanout_pending)
+            .chain(staged_idx)
+            .fold(0u32, |m, i| m | (1 << i));
         // The backend produces the packed BGRA frame — vulkan when
-        // available, cpu last. In direct-scanout mode
-        // the whole readback becomes the framebuffer, so the
-        // drain must cover the full frame — a clip would leave
-        // stale regions visible on the CRTC.
+        // available, cpu last.
         let spec = crate::renderer::OutputSpec {
             w,
             h,
@@ -601,12 +508,9 @@ impl Output {
             // Live layout policy — a spatial output draws the
             // navigable 3D scene instead of flat 2D.
             spatial: is_spatial,
+            scanout_mask,
         };
-        let cover_arg = if self.scan_fbs.len() == 3 {
-            None
-        } else {
-            cover_clip.as_deref()
-        };
+        let cover_arg = cover_clip.as_deref();
         let t_render = std::time::Instant::now();
         // Cooperative tick for the backend's long phases — drains
         // input and moves the cursor plane mid-render so pointer
@@ -623,38 +527,46 @@ impl Output {
             let _ = super::input::drain(input, c);
             super::hwcursor::move_if_active(card, crtc, hwc, c, origin, mode_size, name);
         };
-        let px_ptr =
+        let produced =
             match self
                 .backend
-                .render(comp, spec.clone(), cover_arg, cover_seq, blocked, &mut tick)
+                .render(comp, spec.clone(), cover_arg, cover_seq, &mut tick)
             {
                 Ok(p) => {
                     self.render_errors = 0;
-                    p.as_ptr()
+                    p
                 }
                 Err(err) => {
                     self.render_errors += 1;
                     // A renderer that fails repeatedly is demoted to
                     // the CPU path — a dead GPU must never wedge the
-                    // session on a black screen.
+                    // session on a black screen. The scanout ring
+                    // dies with the GPU backend — cpu copies into
+                    // the fallback dumb BO from then on.
                     if self.render_errors >= 3 {
                         tracing::error!(
                             ?err,
                             output = %self.name,
                             "backend failing — demoting to cpu renderer"
                         );
+                        self.backend.scanout_drop();
+                        // Same kernel-object discipline as
+                        // Drop — a demoted output must not
+                        // leak its ring for the session.
+                        for bo in self.scanout_ring.drain(..) {
+                            let _ = self.card.destroy_framebuffer(bo.fb);
+                            let _ = self.card.destroy_dumb_buffer(bo.db);
+                        }
+                        self.scanout_scanning = None;
+                        self.scanout_pending = None;
                         self.backend =
                             Box::new(crate::renderer::cpu::CpuBackend::new(spec.clone()));
                         self.render_errors = 0;
-                        match self.backend.render(
-                            comp,
-                            spec.clone(),
-                            cover_arg,
-                            cover_seq,
-                            blocked,
-                            &mut tick,
-                        ) {
-                            Ok(p) => p.as_ptr(),
+                        match self
+                            .backend
+                            .render(comp, spec.clone(), cover_arg, cover_seq, &mut tick)
+                        {
+                            Ok(p) => p,
                             Err(err) => {
                                 tracing::warn!(?err, "cpu render failed");
                                 requeue!();
@@ -672,27 +584,10 @@ impl Output {
             .stat_render_ms
             .max(t_render.elapsed().as_secs_f64() * 1000.0);
         // Stage the present — `frame_present()` completes it after
-        // the event loop's interleaved input drain. The direct-
-        // scanout fb for the retired parity rides along so the
-        // present can flip instead of memcpy.
-        let staged_fb = self
-            .backend
-            .last_retired()
-            .and_then(|i| self.scan_fbs.get(i).copied());
-        // In direct-scanout mode the returned slice is a stale
-        // readback (the drain is skipped) — the real pixels live
-        // in the retired parity's dumb BO map. That pointer feeds
-        // dump/screencopy; presents flip and never read it.
-        let px_ptr = self
-            .backend
-            .last_retired()
-            .and_then(|i| self.scan_maps.get(i).copied())
-            .map(|p| p as *const u8)
-            .unwrap_or(px_ptr);
+        // the event loop's interleaved input drain.
         self.staged = Some(StagedPresent {
-            px_ptr,
+            produced,
             clip,
-            fb: staged_fb,
             seq: self.backend.presentable_seq(),
         });
     }
@@ -711,15 +606,20 @@ impl Output {
             return;
         };
         let t_present = std::time::Instant::now();
-        if !self.present(
-            st.px_ptr,
-            st.clip.as_deref(),
-            comp,
-            input,
-            st.fb,
-            st.seq,
-            "staged",
-        ) {
+        let ok = match &st.produced {
+            crate::renderer::Produced::Pixels(px) => self.present_pixels(
+                *px,
+                st.clip.as_deref(),
+                comp,
+                input,
+                st.seq,
+                "staged",
+            ),
+            crate::renderer::Produced::Direct(idx) => {
+                self.present_direct(*idx, comp, st.seq, "staged")
+            }
+        };
+        if !ok {
             // Denied before the CRTC (EBUSY — a settle or earlier
             // flip is still in flight). Dropping the frame here
             // strands its wl_surface.frame callbacks: clients

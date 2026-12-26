@@ -208,6 +208,18 @@ impl CompState {
         data.commit_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let prev = data.shown_buf.lock().unwrap().replace(buf);
+        // The displaced buffer's release point rides the same
+        // deferred-signal staging as the direct commit path —
+        // missing this handover leaked one never-signaled point
+        // per pacing-landed frame on surfaces that mix explicit
+        // sync with pacing gates, shrinking the client's usable
+        // pool one buffer at a time. The landing commit itself
+        // carries no release point: the stash path only holds
+        // rel=None commits by construction of the commit gate,
+        // so release_of is empty after the take().
+        if let Some(pt) = data.release_of.lock().unwrap().take() {
+            self.queue_release_pt(surf, pt, prev.as_ref());
+        }
         if let Some(old) = prev {
             if old.is_alive() && old.id() != next_id {
                 self.queue_release(surf, old);

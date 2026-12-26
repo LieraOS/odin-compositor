@@ -38,12 +38,33 @@ const REPORT_EVERY_MS: u64 = 10_000;
 /// cooldown state lives for the session, entries are cheap.
 pub(crate) struct StarveLog {
     last: std::collections::HashMap<wayland_server::backend::ObjectId, std::time::Instant>,
+    /// Commit→landing tracking per window surface: commits bump
+    /// `commit_gen`, a landed frame swaps `shown_buf`'s object
+    /// id. The divergence — commits flowing while the shown
+    /// buffer never changes — is the frozen-window signature:
+    /// the client is alive and producing frames that never
+    /// reach the screen. The other half of the picture (client
+    /// went silent entirely) stays ambiguous by design — an
+    /// idle window legitimately commits nothing.
+    land: std::collections::HashMap<wayland_server::backend::ObjectId, LandTrack>,
+}
+
+/// Per-surface landing pipeline state for the divergence probe.
+struct LandTrack {
+    /// `commit_gen` seen at the previous scan tick.
+    commit_gen: u64,
+    /// Object id of the buffer currently shown.
+    shown_id: u32,
+    /// Scan-time ms when commits first advanced without a
+    /// landing — u32::MAX while the pipeline is healthy.
+    diverged_at: u32,
 }
 
 impl StarveLog {
     pub(crate) fn new() -> Self {
         Self {
             last: std::collections::HashMap::new(),
+            land: std::collections::HashMap::new(),
         }
     }
 }
@@ -84,6 +105,119 @@ pub(crate) fn scan(
     for s in comp.xpopups.iter() {
         collect(s, "xpopup");
     }
+    // Divergence probe, independent of the callback queue: a
+    // surface whose commit counter advances while its shown
+    // buffer never swaps is the frozen-window signature — the
+    // client produces frames that never reach the screen (stash
+    // full, gate wedged, present starvation upstream). Runs on
+    // every scan regardless of callback stalls.
+    for s in comp.order.iter() {
+        let Some(sd) = s.data::<SurfaceData>() else {
+            continue;
+        };
+        let gen = sd.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let shown_id = sd
+            .shown_buf
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|b| b.id().protocol_id())
+            .unwrap_or(0);
+        let id = s.id();
+        let tr = log.land.entry(id.clone()).or_insert(LandTrack {
+            commit_gen: gen,
+            shown_id,
+            diverged_at: u32::MAX,
+        });
+        if shown_id != tr.shown_id {
+            // A frame landed — the pipeline is healthy.
+            tr.shown_id = shown_id;
+            tr.commit_gen = gen;
+            tr.diverged_at = u32::MAX;
+            continue;
+        }
+        if gen == tr.commit_gen {
+            // No new commits — silent client or idle window,
+            // not this probe's business.
+            continue;
+        }
+        tr.commit_gen = gen;
+        if tr.diverged_at == u32::MAX {
+            tr.diverged_at = now;
+            continue;
+        }
+        let age = now.wrapping_sub(tr.diverged_at);
+        if age >= STARVE_MS && age < 60_000 {
+            tr.diverged_at = u32::MAX;
+            let stashd = sd.sync_stash.lock().unwrap().len();
+            // The pacing stashes complete the picture — a frame
+            // held in fifo_stash/ct_stash is invisible to stash
+            // alone, and an empty sync stash beside a full pacing
+            // stash flips the diagnosis from gate-wedge to
+            // pacing-wedge.
+            let paced = sd.fifo_stash.lock().unwrap().is_some() as u32
+                + sd.ct_stash.lock().unwrap().is_some() as u32;
+            let queued = sd.frames.lock().unwrap().len();
+            let shown: Vec<String> = outs
+                .iter()
+                .map(|o| format!("{}={}", o.name, comp.surf_shown_on(s, &o.name)))
+                .collect();
+            tracing::warn!(
+                surface = ?id.protocol_id(),
+                age_ms = age,
+                stash = stashd,
+                paced,
+                queued,
+                shown = %shown.join(","),
+                pending_release = comp.pending_release.len(),
+                tsig_pending = comp.tsig_pending.len(),
+                "surface commits but shown buffer never advances — frozen content"
+            );
+        }
+    }
+    // Input-delivery probes — the other half of the divergence
+    // picture. A surface that took a press or key and still has
+    // not committed two seconds later is the wedge signature:
+    // the compositor delivered, the client never answered.
+    // Entries whose commit_gen advanced dropped silently —
+    // responding is what a healthy client does.
+    let probes = std::mem::take(&mut comp.input_probe);
+    let mut keep = Vec::with_capacity(probes.len());
+    for p in probes {
+        if p.at.elapsed().as_millis() < STARVE_MS as u128 {
+            keep.push(p);
+            continue;
+        }
+        let Some(sd) = p.surf.data::<SurfaceData>() else {
+            continue; // surface died — nothing to report
+        };
+        let gen = sd.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if gen != p.gen {
+            continue; // committed since delivery — alive
+        }
+        let stashd = sd.sync_stash.lock().unwrap().len();
+        let queued = sd.frames.lock().unwrap().len();
+        let shown: Vec<String> = outs
+            .iter()
+            .map(|o| format!("{}={}", o.name, comp.surf_shown_on(&p.surf, &o.name)))
+            .collect();
+        tracing::warn!(
+            surface = ?p.surf.id().protocol_id(),
+            kind = p.kind,
+            age_ms = p.at.elapsed().as_millis() as u64,
+            stash = stashd,
+            queued,
+            mapped = sd.mapped.load(std::sync::atomic::Ordering::SeqCst),
+            minimized = sd.minimized.load(std::sync::atomic::Ordering::SeqCst),
+            states = ?sd.tl_states.lock().unwrap(),
+            shown = %shown.join(","),
+            pending_release = comp.pending_release.len(),
+            tsig_pending = comp.tsig_pending.len(),
+            "input delivered but surface stayed silent — client wedged"
+        );
+    }
+    comp.input_probe = keep;
+
     if stalled.is_empty() {
         // Second tripwire, independent of callbacks: a client
         // blocked on wl_buffer.release cannot even reach the

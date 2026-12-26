@@ -28,26 +28,40 @@ pub struct OutputSpec {
     /// renderer draws the scene as navigable 3D space instead
     /// of flat 2D. Set per frame from the live layout policy.
     pub spatial: bool,
+    /// Scanout-ring slots the drain must NOT write this frame —
+    /// bit i means ring BO i is on the CRTC or in a pending
+    /// flip. Zero on the copy path and whenever nothing scans.
+    pub scanout_mask: u32,
 }
 
-/// A dmabuf-exported frame plane — the Output imports each fd
-/// into a DRM GEM handle and wraps it in a framebuffer, turning
-/// presents into bare page-flips with no CPU copies.
-pub struct DmaBufPlane {
-    pub fd: std::os::fd::OwnedFd,
-    pub w: u32,
-    pub h: u32,
-    /// Row pitch in bytes — LINEAR layout.
-    pub pitch: u32,
+/// What a render pass produced — either CPU-visible pixels the
+/// present path must copy into scanout, or a scanout-ring slot
+/// the GPU already drained into (no CPU byte ever moves).
+pub enum Produced {
+    /// Packed BGRA rows (w*4) in host memory — the copy path.
+    Pixels(*const u8),
+    /// Ring-slot index whose BO holds the finished frame —
+    /// the present path flips it directly.
+    Direct(usize),
+}
+
+impl Clone for Produced {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Pixels(p) => Self::Pixels(*p),
+            Self::Direct(i) => Self::Direct(*i),
+        }
+    }
 }
 
 /// One backend instance per output — GPU state is per-device and
 /// per-target, never shared globally.
 pub trait Backend {
-    /// Render the current scene for this output and return the
-    /// produced frame as packed BGRA rows (w*4). For zero-copy
-    /// backends this slice is the host view of the target buffer;
-    /// for the CPU path it's the scratch it composited into.
+    /// Render the current scene for this output and report what
+    /// the pass produced. For zero-copy backends the pixels are
+    /// already GPU-side in the scanout ring (`Produced::Direct`);
+    /// for the CPU path and the fallback it's the host memory
+    /// the present path copies.
     ///
     /// `cover_clip` restricts the readback the submission must
     /// produce to the union of the output's queued damage (in
@@ -63,39 +77,14 @@ pub trait Backend {
     /// mutate comp (input dispatch adds damage for the NEXT
     /// frame — harmless mid-render).
     ///
-    /// `blocked` is a bitmask over parities whose dmabuf
-    /// framebuffer the CRTC scans now OR will scan once a
-    /// pending page-flip lands — writing either mid-scan tears
-    /// (and on some drivers wedges the submission outright), so
-    /// a pipelined backend must render into a parity whose bit
-    /// is clear. Bit i set = parity i untouchable; 0 = free.
     fn render(
         &mut self,
         comp: &mut crate::compositor::CompState,
         spec: OutputSpec,
         cover_clip: Option<&[(i32, i32, i32, i32)]>,
         cover_seq: u64,
-        blocked: u8,
         tick: &mut dyn FnMut(&mut crate::compositor::CompState),
-    ) -> anyhow::Result<&[u8]>;
-
-    /// Import scanout planes — dmabuf descriptors of DRM-allocated
-    /// dumb BOs, one per frame parity, index-matched to
-    /// `last_retired`. A backend that can render into imported
-    /// memory returns `true`; presents then flip fbs on those BOs
-    /// instead of CPU-copying pixels into scanout. `false` keeps
-    /// the copy path.
-    fn attach_scanout(&mut self, planes: &[DmaBufPlane]) -> bool {
-        let _ = planes;
-        false
-    }
-
-    /// Parity index (into `dma_planes`) of the pixels the last
-    /// `render`/`take_retired` returned — `None` until the first
-    /// frame retires or when the backend isn't paritied.
-    fn last_retired(&self) -> Option<usize> {
-        None
-    }
+    ) -> anyhow::Result<Produced>;
 
     /// Damage-set sequence bound of the pixels this backend can
     /// currently present — queued sets with a smaller or equal
@@ -119,7 +108,7 @@ pub trait Backend {
     /// backends strand their newest pixels GPU-side until the
     /// next render call; the event loop calls this every tick
     /// so the last frame still lands once its fence retires.
-    /// Returns the retired buffer's pixel pointer exactly once.
+    /// Returns the retired frame exactly once.
     /// `comp`/`name` carry the fence completions into the
     /// release anchor — on real hardware THIS path retires the
     /// majority of frames, not render()'s own scan.
@@ -127,10 +116,28 @@ pub trait Backend {
         &mut self,
         comp: &mut crate::compositor::CompState,
         name: &str,
-    ) -> Option<*const u8> {
+    ) -> Option<Produced> {
         let _ = (comp, name);
         None
     }
+
+    /// Import the output's scanout BO ring for the direct-drain
+    /// path — one (dmabuf fd, pitch bytes, total bytes) triple
+    /// per ring slot, ring index == pipeline parity. The fds
+    /// are dups whose ownership moves to the driver on a
+    /// successful import; the backend closes them on failure.
+    /// Returns true when the GPU-side drain engaged — the
+    /// present path then flips ring slots instead of copying.
+    /// Default false: the copy fallback stays in charge.
+    fn scanout_import(&mut self, bos: &[(std::os::fd::RawFd, usize, usize)]) -> bool {
+        let _ = bos;
+        false
+    }
+
+    /// Drop every imported scanout resource — the ring is
+    /// going away (mode change, teardown). After this the
+    /// backend is back on the readback/copy path.
+    fn scanout_drop(&mut self) {}
 }
 
 /// Try backends in preference order — Vulkan, then CPU.

@@ -109,6 +109,20 @@ fn keycode(name: &str) -> Option<u32> {
         "Right" => 106,
         "Up" => 103,
         "Down" => 108,
+        // Navigation/editing cluster — the block every full-size
+        // keyboard carries above the arrows.
+        "Print" | "SysRq" => 99,
+        "ScrollLock" => 70,
+        "Pause" => 119,
+        "Insert" => 110,
+        "Home" => 102,
+        "End" => 107,
+        "PageUp" | "PgUp" | "Prior" => 104,
+        "PageDown" | "PgDn" | "Next" => 109,
+        // Numpad enter is a distinct keycode from the main Return
+        // — bindings on either must name the one they mean.
+        "KpEnter" => 96,
+        "Menu" | "Compose" => 127,
         "F1" => 59,
         "F2" => 60,
         "F3" => 61,
@@ -170,6 +184,7 @@ pub fn load() -> Config {
             // Defaults: the compositor stays usable out of the box.
             let mut defaults = "C-A-t = spawn weston-terminal\n\
                             C-A-c = spawn weston-clickdot\n\
+                            Print = spawn ragnar-screenshot\n\
                             A-Tab = cycle-focus\n\
                             C-A-Space = toggle-layout\n\
                             C-Escape = zoom-spatial\n\

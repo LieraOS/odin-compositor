@@ -365,6 +365,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for CompState {
             lp::Request::Destroy => {
                 if let Some(c) = &state.constraint {
                     if matches!(&c.kind, ConstraintKind::Lock(o) if o.id() == obj.id()) {
+                        tracing::info!(active = c.active, "lock constraint destroyed");
                         state.constraint = None;
                     }
                 }
@@ -393,6 +394,7 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for CompState {
             cp::Request::Destroy => {
                 if let Some(c) = &state.constraint {
                     if matches!(&c.kind, ConstraintKind::Confine(o) if o.id() == obj.id()) {
+                        tracing::info!(active = c.active, "confine constraint destroyed");
                         state.constraint = None;
                     }
                 }

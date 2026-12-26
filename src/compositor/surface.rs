@@ -134,9 +134,22 @@ pub struct SurfaceData {
     /// next commit, like the attach itself.
     pub sync_acq: std::sync::Mutex<Option<crate::compositor::syncobj::SyncPoint>>,
     pub sync_rel: std::sync::Mutex<Option<crate::compositor::syncobj::SyncPoint>>,
-    /// A committed attach held back until its fence signals —
+    /// Committed attaches held back until their fences signal —
     /// explicit (syncobj timeline) or implicit (dmabuf fences).
-    pub sync_stash: std::sync::Mutex<Option<crate::compositor::syncobj::SyncStash>>,
+    /// A bounded newest-ready-wins queue, front = oldest commit.
+    /// Never a single slot again: replacing a pending attach
+    /// with every new commit always waits on the YOUNGEST
+    /// fence, so the oldest — the point that signals first on
+    /// a monotonic timeline — never survives to land whenever
+    /// fence latency outlasts the commit interval. That is the
+    /// surface freeze: commits, damage and presents all keep
+    /// flowing while `shown_buf` never advances.
+    pub sync_stash:
+        std::sync::Mutex<std::collections::VecDeque<crate::compositor::syncobj::SyncStash>>,
+    /// Frame ticks since a fenced attach last landed while the
+    /// stash queue held entries — the surface-freeze clock the
+    /// watchdog warning reports on.
+    pub stash_stall: std::sync::atomic::AtomicU32,
     /// Release point belonging to the currently shown buffer —
     /// queued for deferred signaling when it leaves the screen.
     pub release_of: std::sync::Mutex<Option<crate::compositor::syncobj::SyncPoint>>,
@@ -272,6 +285,21 @@ pub struct SurfaceData {
     /// translates XShape input masks through this, so ignoring
     /// it lets invisible overlay windows eat clicks.
     pub input_region: std::sync::Mutex<Option<Vec<(i32, i32, i32, i32)>>>,
+    /// wl_surface.set_opaque_region pending snapshot — outer
+    /// Some = a request ran since the last commit, inner None =
+    /// the client passed a NULL region (reset to fully
+    /// translucent). Double-buffered like the buffer attach:
+    /// the scanout candidacy must never pair a new region with
+    /// the pre-commit buffer content.
+    pub opaque_pending:
+        std::sync::Mutex<Option<Option<Vec<(i32, i32, i32, i32)>>>>,
+    /// Committed opaque region — the surface-local rect union
+    /// the client guarantees to draw opaquely. `None` = no
+    /// region committed (or explicitly reset), meaning no pixel
+    /// is guaranteed opaque. Direct scanout consumes exactly
+    /// this: raw scanout bypasses compositing, so every pixel
+    /// outside the opaque region would scan out unblended.
+    pub opaque: std::sync::Mutex<Option<Vec<(i32, i32, i32, i32)>>>,
     /// xdg_toplevel.set_min_size / set_max_size — the client's
     /// own resize bounds in window-geometry space. The
     /// interactive resize grab clamps to them; (0,0) = unset.

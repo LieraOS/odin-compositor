@@ -16,6 +16,10 @@
 // NVIDIA 580) and naga's WGSL front-end has no push constants.
 struct DrainParams {
     offset: vec2<u32>,
+    // Destination row stride in PIXELS — the scanout BO's pitch
+    // is driver-chosen and usually padded past width*4 bytes;
+    // the tightly-packed readback passes width exactly.
+    stride: u32,
 }
 @group(0) @binding(3) var<uniform> params: DrainParams;
 
@@ -35,5 +39,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Sampled B8G8R8A8 arrives as (r,g,b,a); pack to B,G,R,A byte
     // order to match the compositor's framebuffer layout.
     let px = to_u8(c.b) | (to_u8(c.g) << 8u) | (to_u8(c.r) << 16u) | (to_u8(c.a) << 24u);
-    dst_buf[p.y * dims.x + p.x] = px;
+    dst_buf[p.y * params.stride + p.x] = px;
 }

@@ -155,7 +155,10 @@ impl Dispatch<ZwpInputMethodV2, ImData> for CompState {
                 // The grabbed client needs the keymap before it
                 // can make sense of key events — same blob the
                 // real wl_keyboard path shares.
-                if let Some((fd, size)) = super::keymap::keymap_fd(&state.cfg) {
+                if let Some((fd, size)) = state
+                    .xkb
+                    .as_ref()
+                    .and_then(|x| super::keymap::keymap_fd(&x.text)) {
                     use std::os::unix::io::AsFd;
                     g.keymap(
                         wayland_server::protocol::wl_keyboard::KeymapFormat::XkbV1,
@@ -273,6 +276,18 @@ impl CompState {
         }
     }
 
+    /// Is a live input-method keyboard grab intercepting keys
+    /// right now — the read-only probe for paths that must skip
+    /// the grab without feeding it (synthetic key repeats).
+    pub fn im_grab_live(&self) -> bool {
+        self.im
+            .as_ref()
+            .and_then(|im| im.data::<ImData>())
+            .and_then(|d| d.grab.lock().unwrap().clone())
+            .map(|g| g.is_alive())
+            .unwrap_or(false)
+    }
+
     /// Hardware key while an IM grab is live → the grab client,
     /// not the focus surface. Returns true when consumed.
     pub fn im_key(&mut self, key: u32, pressed: bool) -> bool {
@@ -315,8 +330,12 @@ impl CompState {
             return false;
         }
         let serial = self.next_serial_pub();
-        let (dep, lat, lck) = super::keymap::mods_to_xkb(self.udev_mods);
-        grab.modifiers(serial, dep, lat, lck, 0);
+        let (dep, lat, lck, grp) = self
+            .xkb
+            .as_ref()
+            .map(|x| x.serialize())
+            .unwrap_or((0, 0, 0, 0));
+        grab.modifiers(serial, dep, lat, lck, grp);
         true
     }
 }

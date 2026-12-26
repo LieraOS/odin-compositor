@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Scanout sharing — the bridge that lets output capture read
-//! the frames the GPU already rendered, instead of re-compositing
-//! the scene on the CPU (which structurally cannot see dmabuf
-//! content: those pixels only ever exist inside the GPU).
+//! the frames the compositor already presented, instead of
+//! re-compositing the scene on the CPU (which structurally
+//! cannot see dmabuf content: those pixels only ever exist
+//! inside the GPU).
 //!
-//! The backend's direct-scanout design renders straight into
-//! DRM dumb BOs — CPU-mappable by construction. This module
-//! carries the per-output map addresses plus which parity is
-//! currently scanned, shared between the backend outputs
-//! (writers) and the compositor's screencopy path (reader).
-//! Both sides run on the single event-loop thread, so the
-//! mutex never contends; it exists only because the type
-//! crosses an Arc boundary.
+//! Every output presents into one persistent DRM dumb BO —
+//! CPU-mappable by construction, and the exact memory the CRTC
+//! scans. This module carries the per-output map address,
+//! shared between the backend outputs (writers) and the
+//! compositor's screencopy path (reader). Both sides run on
+//! the single event-loop thread, so the mutex never contends;
+//! it exists only because the type crosses an Arc boundary.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,23 +21,17 @@ use std::sync::{Arc, Mutex};
 /// One output's scanout memory layout, as shared with capture
 /// consumers.
 pub struct ScanoutEntry {
-    /// CPU map base addresses of the scanout BOs, usize-cast —
+    /// CPU map base address of the scanout BO, usize-cast —
     /// raw pointers are not Send, and every access happens on
-    /// the event-loop thread anyway. Index-matched with the
-    /// output's scanout parities.
-    pub maps: Vec<usize>,
+    /// the event-loop thread anyway.
+    pub map: usize,
     /// BO pitch in bytes — scanout rows are NOT tightly packed.
     pub pitch: u32,
     /// Output pixel size.
     pub w: i32,
     pub h: i32,
-    /// The parity whose pixels the CRTC scans (or a pending flip
-    /// targets — its content is final either way, rendering
-    /// completes before the flip is offered). None before the
-    /// first modeset.
-    pub scanned: Option<usize>,
     /// True while a client's own dmabuf owns the CRTC (direct
-    /// scanout) — the composited parities are stale then and
+    /// scanout) — the composited scanout BO is stale then and
     /// capture must fall back to the CPU composite.
     pub direct: bool,
 }
@@ -51,18 +45,16 @@ pub fn new_share() -> ScanoutShare {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Read an output-local rect out of the currently scanned
-/// parity — returns tightly packed XRGB8888 rows (w*4 stride).
-/// None when the output has no live scanout share, no frame
-/// scanned yet, or a client direct-scanout buffer owns the
-/// CRTC (composited parities stale — caller falls back to the
-/// CPU composite).
+/// Read an output-local rect out of the scanout BO — returns
+/// tightly packed XRGB8888 rows (w*4 stride). None when the
+/// output has no live scanout share, no scanout BO yet, or a
+/// client direct-scanout buffer owns the CRTC (composited
+/// content stale — caller falls back to the CPU composite).
 ///
-/// The scanout memory is read-only for us and stable while
-/// scanned: rendering always targets a different parity, so the
-/// copy below can at worst tear across a flip landing mid-read
-/// — the same guarantee every production compositor's capture
-/// gives.
+/// The scanout memory is stable between presents: the CPU copy
+/// only writes inside damage clips, so the read below can at
+/// worst tear across a present landing mid-read — the same
+/// guarantee every production compositor's capture gives.
 pub fn read(
     share: &ScanoutShare,
     output: &str,
@@ -75,16 +67,10 @@ pub fn read(
         let table = share.lock().unwrap();
         // Clone the few fields needed — the lock must not be
         // held across the pixel copy.
-        table
-            .get(output)
-            .map(|e| (e.maps.clone(), e.pitch, e.w, e.h, e.scanned, e.direct))
+        table.get(output).map(|e| (e.map, e.pitch, e.w, e.h, e.direct))
     }?;
-    let (maps, pitch, ow, oh, scanned, direct) = entry;
-    if direct {
-        return None;
-    }
-    let base = *maps.get(scanned?)?;
-    if base == 0 {
+    let (base, pitch, ow, oh, direct) = entry;
+    if direct || base == 0 {
         return None;
     }
     // Clip the requested rect into the output bounds — a

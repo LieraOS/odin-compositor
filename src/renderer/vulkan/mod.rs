@@ -7,6 +7,7 @@
 //! modifier path replaces the copy with a direct framebuffer
 //! import.
 
+pub(crate) mod boimport_test;
 pub(crate) mod context;
 pub(crate) mod drain;
 pub(crate) mod draw;
@@ -14,7 +15,8 @@ pub(crate) mod import;
 pub(crate) mod import_worker;
 mod pipeline;
 pub(crate) mod render;
-mod scanout;
+pub(crate) mod scanout;
+pub(crate) mod scanout_test;
 pub(crate) mod selftest;
 pub(crate) mod submit_test;
 mod target;
@@ -37,9 +39,9 @@ pub fn context_probe(card_fd: std::os::fd::RawFd) -> Result<String> {
     ))
 }
 
-/// Readback parity count — three slots so direct scanout
-/// always has a buffer that is neither on the CRTC nor the
-/// just-retired frame about to present.
+/// Readback parity count — three slots so the pipeline always
+/// has a parity that is neither in flight on the GPU nor the
+/// just-retired frame the present path reads.
 pub(crate) const PARITIES: usize = 3;
 
 /// An imported dmabuf texture plus the source fd it was built
@@ -161,15 +163,8 @@ pub struct VulkanBackend {
     /// image the frame path rewrites when a cursor-shape is set.
     pub(crate) cursor_tex: Option<(Tex, i32, i32)>,
     /// Parity of the pixels the last `render`/`take_retired`
-    /// handed to the present path — the index matching the
-    /// `dma_planes`/`scan_fbs` arrays for direct scanout.
+    /// handed to the present path.
     pub(crate) last_out: Option<usize>,
-    /// Imported scanout copy targets — dumb-BO dmabufs, one per
-    /// parity. `Some` means the finished frame reaches scanout
-    /// memory through a single transfer copy out of the VRAM
-    /// color attachment, and the drain+readback CPU path is
-    /// skipped entirely.
-    pub(crate) scan: Option<[scanout::ScanImg; PARITIES]>,
     /// Shared host-memory arena — surface upload textures bind
     /// slots out of one permanent allocation instead of paying
     /// a vkAllocateMemory+vkMapMemory pair per texture. `None`
@@ -181,6 +176,10 @@ pub struct VulkanBackend {
     /// `ODIN_LINEAR_UPLOAD=1` forces that for driver
     /// workarounds.
     pub(crate) staging: Vec<upload_dma::Staging>,
+    /// Imported scanout ring — one slot per parity, slot i is
+    /// the drain target whenever parity i records. Empty while
+    /// the readback/cpu-copy fallback owns the present path.
+    pub(crate) scanout: Vec<scanout::ScanoutImp>,
 }
 
 impl VulkanBackend {
@@ -266,9 +265,9 @@ impl VulkanBackend {
             frame_seq: 0,
             cursor_tex: None,
             last_out: None,
-            scan: None,
             arena,
             staging,
+            scanout: Vec::new(),
         })
     }
 }
@@ -283,11 +282,9 @@ impl Drop for VulkanBackend {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
         }
-        if let Some(scan) = &self.scan {
-            for img in scan {
-                img.destroy(&self.ctx.device);
-            }
-        }
+        // Scanout-ring imports die before the drain/pipeline
+        // they reference — the device is provably idle here.
+        self.scanout_destroy();
         self.drain.destroy(&self.ctx.device);
         self.arrow.destroy(&self.ctx.device, None);
         // Surface textures and the pool are raw vk handles — no

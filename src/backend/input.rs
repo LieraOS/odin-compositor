@@ -248,6 +248,13 @@ pub fn drain(li: &mut Libinput, comp: &mut crate::compositor::CompState) -> Resu
                 // own defaults for every device, hotplug or boot.
                 crate::input_conf::apply_device(&mut dev, &comp.cfg.input);
                 comp.tablet_device_added(&dev);
+                // Keyboards join the LED registry — the physical
+                // NumLock/CapsLock/ScrollLock lights only follow
+                // xkb because the compositor writes them back.
+                comp.kbd_leds_track_added(&dev);
+            }
+            Event::Device(input::event::DeviceEvent::Removed(e)) => {
+                comp.kbd_leds_track_removed(&e.device());
             }
             Event::Tablet(e) => {
                 comp.tablet_tool(&e);
@@ -258,6 +265,11 @@ pub fn drain(li: &mut Libinput, comp: &mut crate::compositor::CompState) -> Resu
             _ => {}
         }
     }
+    // xkb's lock state only changes through key events, and key
+    // events only arrive here — syncing once per batch puts the
+    // hardware LEDs at most one batch behind the logical state,
+    // which is the same ordering wlroots' modifier path has.
+    comp.kbd_leds_sync();
     comp.stat_input_ms = comp.stat_input_ms.max(oldest_ms);
     Ok(())
 }

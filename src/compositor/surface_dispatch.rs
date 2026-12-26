@@ -57,9 +57,18 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                         .unwrap_or_default()
                 });
             }
-            wl_surface::Request::SetOpaqueRegion { .. } => {
-                // Rendering hint only — the CPU/Vulkan paths don't
-                // consume it yet; ignoring is spec-legal.
+            wl_surface::Request::SetOpaqueRegion { region } => {
+                // Snapshot the rect union — protocol semantics
+                // copy the region at request time, later edits
+                // to the region object don't leak through.
+                // Pending state: the committed copy applies at
+                // commit, so scanout candidacy never pairs a new
+                // region with the pre-commit buffer.
+                *data.opaque_pending.lock().unwrap() = Some(region.map(|r| {
+                    r.data::<super::shm::RegionData>()
+                        .map(|d| d.rects.lock().unwrap().clone())
+                        .unwrap_or_default()
+                }));
             }
             wl_surface::Request::Commit => {
                 // Synchronized subsurfaces HOLD their commit —
@@ -106,24 +115,32 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompState {
                 // scan_mask → surf_size re-locks shown_buf and
                 // deadlocks against a held guard.
                 let shown = data.shown_buf.lock().unwrap().take();
-                if let Some(old) = shown {
-                    if old.is_alive() {
-                        state.queue_release(surf, old);
-                    }
-                }
                 // Explicit-sync teardown — a dying surface still
                 // owes its release point a signal (the client's
                 // buffer pool waits on it) and a pending stash
-                // a cleanup pass.
-                if let Some(pt) = data.release_of.lock().unwrap().take() {
-                    state.queue_release_pt(surf, pt);
+                // a cleanup pass. The release point belongs to
+                // the shown buffer — same displaced pixels, same
+                // scanout anchor, so it queues with that buffer's
+                // identity.
+                if let Some(old) = shown {
+                    if let Some(pt) = data.release_of.lock().unwrap().take() {
+                        state.queue_release_pt(surf, pt, Some(&old));
+                    }
+                    if old.is_alive() {
+                        state.queue_release(surf, old);
+                    }
+                } else if let Some(pt) = data.release_of.lock().unwrap().take() {
+                    state.queue_release_pt(surf, pt, None);
                 }
-                if let Some(st) = data.sync_stash.lock().unwrap().take() {
+                // Every queued stashed attach is released like a
+                // replaced shown buffer — never sampled means
+                // finished-usage trivially holds.
+                for st in data.sync_stash.lock().unwrap().drain(..) {
+                    if let Some(r) = st.rel {
+                        state.queue_release_pt(surf, r, Some(&st.buf));
+                    }
                     if st.buf.is_alive() {
                         state.queue_release(surf, st.buf);
-                    }
-                    if let Some(r) = st.rel {
-                        state.queue_release_pt(surf, r);
                     }
                 }
                 state.sync_waiters.retain(|s| s.id() != surf.id());
@@ -312,9 +329,11 @@ impl CompState {
             // has actually been presented (frame_done).
             let prev = std::mem::replace(&mut *data.shown_buf.lock().unwrap(), next);
             // The displaced release point follows the same
-            // deferred-signal staging — GPU provably done.
+            // deferred-signal staging — GPU provably done. It
+            // belongs to the displaced buffer: same pixels,
+            // same scanout anchor.
             if let Some(pt) = data.release_of.lock().unwrap().take() {
-                state.queue_release_pt(surf, pt);
+                state.queue_release_pt(surf, pt, prev.as_ref());
             }
             *data.release_of.lock().unwrap() = rel;
             if let Some(old) = prev {
@@ -333,6 +352,11 @@ impl CompState {
         }
         if let Some(c) = data.ctype_pending.lock().unwrap().take() {
             *data.content_type.lock().unwrap() = c;
+        }
+        // Opaque region — same double-buffered discipline. The
+        // scanout candidacy reads only this committed copy.
+        if let Some(r) = data.opaque_pending.lock().unwrap().take() {
+            *data.opaque.lock().unwrap() = r;
         }
         // Tearing hint — same double-buffered discipline.
         if let Some(t) = data.tearing_pending.lock().unwrap().take() {

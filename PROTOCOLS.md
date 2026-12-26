@@ -11,14 +11,28 @@ client programs in the nested selftest or a live session.
 ## Core shell
 
 - **xdg-shell (xdg_wm_base v6)** — toplevels with state
-  (activated/maximized/fullscreen), `xdg_popup` menus via
-  `xdg_positioner`, correct SHM buffer lifecycle
-  (`wl_buffer.release`, damage-only commits keep the shown
-  buffer); `configure_bounds` reports the window's usable
-  output rect, `wm_capabilities` the honest list
+  (activated/maximized/fullscreen), correct SHM buffer
+  lifecycle (`wl_buffer.release`, damage-only commits keep
+  the shown buffer); `configure_bounds` reports the window's
+  usable output rect, `wm_capabilities` the honest list
   (maximize/fullscreen/minimize — no window menu), the
   `suspended` state marks invisible/minimized toplevels, and
-  `set_minimized` drives the real iconify path
+  `set_minimized` drives the real iconify path.
+  `xdg_popup` menus follow the spec literally: the positioner
+  math is gravity-correct in the parent's window-geometry
+  frame (proven against GTK wire captures — a horizontal
+  gravity inversion once placed every menu its own width to
+  the left), popup grabs confine pointer routing to the
+  owning client for the menu's lifetime (while ungrabbed
+  tooltip popups never affect routing), press-drag-release
+  menu navigation resolves the implicit and popup grab
+  layers correctly, nested popups resolve positions through
+  the full parent chain (submenus land beside their parent
+  menu, on the right monitor), `reposition` implements the
+  full repositioned+configure handshake, hitboxes track the
+  live buffer size instead of the creation size, and a menu
+  mapping under the resting pointer owns focus from its
+  first frame
 - **`wlr-layer-shell` v4** — panels, wallpapers, launchers,
   notifications: anchors, margins, exclusive zones/edges,
   keyboard interactivity, the configure/ack handshake, all four
@@ -43,8 +57,20 @@ client programs in the nested selftest or a live session.
 
 - **Seat input** — pointer motion/buttons/axis with
   `wl_pointer.frame`, click-to-focus, move/resize grabs;
+  implicit button grabs anchor the event stream to the
+  pressed surface until the final release (scrollbars,
+  sliders and text selections never lose their release,
+  even when the pointer leaves the window mid-drag), with
+  clean grab teardown when a surface dies mid-grab;
   keyboard with keymap, live modifiers and repeat info
   (version-gated for older client binds)
+- **`wp_pointer_warp_v1`** — client-requested pointer
+  repositioning: games warp the cursor to their anchor.
+  The serial must be a real enter serial issued to the
+  client, the target must lie inside the surface, and the
+  warp is honored when the surface holds pointer focus or
+  an implicit grab — verified end-to-end by a scripted
+  protocol test client
 - **`zwp_relative_pointer_v1`** — raw, unaccelerated deltas for
   games alongside the accelerated pair
 - **`zwp_pointer_constraints_v1`** — pointer lock and confine
@@ -116,6 +142,21 @@ client programs in the nested selftest or a live session.
   ASYNC_PAGE_FLIP on the DRM path with driver fallback
 - **`wp_presentation`** — per-surface present feedback with
   real timestamps, refresh interval and sequence numbers
+- **`wp_fifo_v1`** — display-refresh readiness constraints:
+  `set_barrier`/`wait_barrier` cap a surface at one content
+  update per refresh cycle without the round-trip latency of
+  wl_surface.frame callbacks. Requests ride the commit as
+  double-buffered state, the barrier latches at the first
+  present after the commit and held attaches land through
+  the same stash discipline as the sync fence path
+- **`wp_commit_timing_v1`** — client-provided target
+  timestamps ("present as closely as possible to, but not
+  before, T") on CLOCK_MONOTONIC — the same clock
+  wp_presentation advertises; future timestamps hold the
+  attach until the presentation clock passes. The
+  fifo/commit-timing pair is the modern mesa/gamescope
+  pacing path — both verified end-to-end by a scripted
+  protocol test client
 - **`zwp_idle_inhibit_manager_v1`** — per-surface idle
   inhibition
 - **`ext_idle_notifier_v1`** — idle/resumed notifications with
@@ -161,3 +202,21 @@ client programs in the nested selftest or a live session.
   id/name/coordinates/capabilities/state, activate + assign
   batched by `commit`, live diffs after compositor-driven
   switches — verified by ws_proto_test
+- **`wp_security_context_v1`** — sandbox-engine security
+  contexts: the engine hands over a listening socket it
+  already bound, clients connecting through it carry
+  sandbox_engine/app_id/instance_id metadata for the
+  connection's whole life. Write-once fields, one-shot
+  commit, the listening-socket requirement and the
+  no-nesting rule are enforced per spec — verified through
+  the wire by a scripted sandbox-engine test client
+- **`wp_drm_lease_v1`** — DRM leasing for VR compositors
+  (Monado, SteamVR) and clients driving a connector
+  directly: the device global hands out the card fd plus
+  one connector object per leaseable connector, grants get
+  lease_fd once, denials get finished; the object's lifetime
+  is the lease lifetime — destroy or client death queues a
+  revoke, and a leased connector's CRTC stays untouched.
+  The protocol layer queues submits/revokes onto the backend
+  tick rather than calling ioctls itself — verified by a
+  scripted protocol test client

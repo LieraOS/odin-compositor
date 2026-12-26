@@ -93,7 +93,8 @@ impl CompState {
             return;
         };
         if !Self::has_window_role(sd) {
-            warn!("xdg_activation: target is not a toplevel — ignored");
+            warn!(surf = surface.id().protocol_id(),
+                "xdg_activation: target is not a toplevel — ignored");
             return;
         }
         info!(

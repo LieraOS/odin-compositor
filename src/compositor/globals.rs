@@ -36,7 +36,12 @@ impl CompState {
         handle.create_global::<Self, wl_subcompositor::WlSubcompositor, ()>(1, ());
         handle.create_global::<Self, wl_shm::WlShm, ()>(2, ());
         handle.create_global::<Self, xdg_wm_base::XdgWmBase, ()>(6, ());
-        handle.create_global::<Self, wl_seat::WlSeat, ()>(9, ());
+        // v10: the highest version whose wl_keyboard contract we
+        // fully implement — v10 unlocks the `repeated` key state
+        // (server-side key repetition), v11 would additionally
+        // obligate the wl_keyboard.warp event, which the pointer
+        // warp implementation does not emit yet.
+        handle.create_global::<Self, wl_seat::WlSeat, ()>(10, ());
         handle.create_global::<Self, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
         // Pointer extensions — relative deltas, lock/confine,
         // themed cursor shapes; games and precision tools need
@@ -128,8 +133,7 @@ impl CompState {
             .context("no free odin-N socket")?;
         crate::spawn::set_socket_name(&name);
         info!(socket = %name, "compositor socket listening");
-        Ok((
-            Self {
+        let mut state = Self {
                 dh: handle.clone(),
                 display: Some(display),
                 order: Vec::new(),
@@ -147,7 +151,7 @@ impl CompState {
                 motion_pending: false,
                 pending_release: std::collections::VecDeque::new(),
                 flip_state: std::collections::HashMap::new(),
-                direct_scanouts: std::collections::HashSet::new(),
+                scanout_scanning: std::collections::HashMap::new(),
                 cursor_surf: None,
                 cursor_hotspot: (0, 0),
                 cursor_hidden: None,
@@ -217,6 +221,8 @@ impl CompState {
                 ws_clients: Vec::new(),
                 cfg: crate::config::load(),
                 udev_mods: 0,
+                xkb: None,
+                kbd_leds: super::kbd_leds::KbdLeds::new(),
                 grab: None,
                 rs_pending: None,
                 repeat_key: None,
@@ -266,6 +272,9 @@ impl CompState {
                 x_display: None,
                 xwl_client: None,
                 client_names: Default::default(),
+                input_probe: Default::default(),
+                key_mute: Default::default(),
+                flush_mute: Default::default(),
                 scanout_share: crate::scanout::new_share(),
                 rel_stat_sent: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 rel_stat_unmatched: std::sync::Arc::new(std::sync::Mutex::new(0)),
@@ -291,9 +300,14 @@ impl CompState {
                 spatial_cfg: Default::default(),
                 spatial: Default::default(),
                 xreqs: Vec::new(),
-            },
-            sock,
-        ))
+        };
+        // The XKB world compiles once here — keymap, live state
+        // machine and client handout text all from the same
+        // source, so compositor-side modifier tracking and what
+        // clients decode can never disagree. A compile failure
+        // degrades to the old no-keymap shape instead of panic.
+        state.xkb = super::keymap::build(&state.cfg);
+        Ok((state, sock))
     }
 }
 
@@ -482,6 +496,12 @@ impl CompState {
         // Copy-capture sessions bound to this output are dead —
         // their clients get `stopped`, not silent garbage.
         self.cap_src_died(&copy_capture::CapSrc::Output(name.to_string()));
+        // The release bookkeeping dies with the output: nothing
+        // scans or samples there anymore, so pending anchors on
+        // it must pass (the drain treats a missing frontier as
+        // released) instead of waiting out the wall-clock cap.
+        self.scanout_scanning.remove(name);
+        self.flip_state.remove(name);
     }
 
     /// Hotplug announce: register the wl_output global, then push

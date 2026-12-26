@@ -27,7 +27,15 @@ impl GlobalDispatch<WpPresentation, ()> for CompState {
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
-        data_init.init::<WpPresentation, ()>(resource, ());
+        let obj = data_init.init::<WpPresentation, ()>(resource, ());
+        // clock_id is a mandatory once-per-bind event: clients
+        // (Chromium's presentation-time scheduler, GTK4) decide
+        // whether they can trust the feedback timestamps by it.
+        // With the event missing a strict client treats every
+        // presented() timestamp as uninterpretable. The value is
+        // the linux clockid — CLOCK_MONOTONIC is 1, matching the
+        // clock_gettime(Monotonic) source used in present_feedback.
+        obj.clock_id(1);
     }
 }
 

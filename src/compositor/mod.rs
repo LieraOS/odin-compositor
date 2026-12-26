@@ -51,8 +51,10 @@ pub mod idle_notify;
 pub mod input_inhibit;
 pub mod input_method;
 pub mod kbd_inhibit;
+pub mod kbd_leds;
 pub mod key_event;
 pub mod keymap;
+pub mod seat_keys;
 pub mod layer;
 mod layer_dispatch;
 pub mod outpower;
@@ -71,6 +73,7 @@ pub mod pump;
 mod release;
 pub mod render;
 mod scanout;
+mod opaque_cover;
 pub mod screencopy;
 pub mod seat;
 pub mod security_context;
@@ -233,19 +236,25 @@ pub struct CompState {
     pub pending_release: std::collections::VecDeque<(
         std::time::Instant,
         u64,
-        Vec<(String, u64)>,
+        Vec<(String, release::Anchor)>,
         wl_buffer::WlBuffer,
     )>,
     /// Per-output flip frontier — newest submitted sweep, newest
     /// completed sweep, and the sweeps of flips still in flight.
     /// The release anchor `pending_release` waits on.
     pub flip_state: std::collections::HashMap<String, release::FlipFrontier>,
-    /// Outputs currently scanning a client buffer directly —
-    /// the backend marks these while the lone-fullscreen path
-    /// owns the CRTC. Their releases keep the strict flip
-    /// frontier because there the scanout itself is the buffer
-    /// consumer; everything else releases on render completion.
-    pub direct_scanouts: std::collections::HashSet<String>,
+    /// Output name → (client buffer object id, submission
+    /// sweep) of the direct-scanout flip most recently offered
+    /// there — the buffer the CRTC may still be scanning right
+    /// now. This is the per-buffer scanout lifetime anchor: a
+    /// displaced buffer whose id matches waits for flip
+    /// completion on that output, no matter whether the
+    /// scanout MODE still exists by then. Entries clear exactly
+    /// when a later flip completion lands or a modeset rewrites
+    /// the CRTC — never at scanout exit, because the CRTC does
+    /// not care what mode the compositor is in.
+    pub scanout_scanning:
+        std::collections::HashMap<String, (wayland_server::backend::ObjectId, u64)>,
     /// Client-provided cursor surface from wl_pointer.set_cursor.
     pub cursor_surf: Option<wl_surface::WlSurface>,
     /// Cursor hotspot — offset inside the cursor image.
@@ -523,9 +532,18 @@ pub struct CompState {
     /// Keybindings loaded at startup.
     pub cfg: crate::config::Config,
     /// Live modifier mask on real input (udev) — tracked from
-    /// libinput key events (ctrl=1, alt=2, shift=4, super=8) AND
-    /// mirrored into wl_keyboard.modifiers for clients.
+    /// libinput key events (ctrl=1, alt=2, shift=4, super=8) and
+    /// used ONLY for compositor keybindings. Client-visible
+    /// modifier state is xkb's job, never this mask's.
     pub udev_mods: u32,
+    /// The compositor-wide XKB world — compiled keymap, live
+    /// state machine, text handout. Built once at startup; the
+    /// fallback when compilation fails keeps a None here and
+    /// clients receive no keymap (same failure shape as before).
+    pub xkb: Option<keymap::Xkb>,
+    /// Physical keyboard LED registry — xkb decides the logical
+    /// lock state, this writes it back to the hardware LEDs.
+    pub kbd_leds: kbd_leds::KbdLeds,
     /// Active pointer grab (window move/resize) — None normally.
     pub grab: Option<Grab>,
     /// Coalesced resize configure for a grabbed NATIVE toplevel —
@@ -586,7 +604,7 @@ pub struct CompState {
     pub tsig_pending: std::collections::VecDeque<(
         std::time::Instant,
         u64,
-        Vec<(String, u64)>,
+        Vec<(String, release::Anchor)>,
         crate::compositor::syncobj::SyncPoint,
     )>,
     /// Primary selection owner — unified SelSrc so a
@@ -631,6 +649,20 @@ pub struct CompState {
     /// insert time — denial logs name their clients instead of
     /// printing raw InnerClientId pointers nobody can map.
     pub client_names: std::collections::HashMap<wayland_backend::server::ClientId, String>,
+    /// Input deliveries awaiting the surface's visible response
+    /// — starve_scan evaluates them two seconds later: a press
+    /// or key that produced no new commit means the client is
+    /// wedged, the single strongest signature of the frozen-
+    /// window bug (the other half — commits flowing but never
+    /// landing — is the divergence probe in the same scan).
+    pub input_probe: Vec<InputProbe>,
+    /// Surfaces already warned about receiving keys with no
+    /// wl_keyboard recipient — one line per surface, then mute.
+    pub key_mute: std::collections::HashSet<wayland_server::backend::ObjectId>,
+    /// Per-client cooldown for socket-full warnings — a client
+    /// that stopped reading keeps failing every tick.
+    pub flush_mute:
+        std::collections::HashMap<wayland_backend::server::ClientId, std::time::Instant>,
     /// Session-leader processes (-S/--session commands) — the
     /// wlroots/labwc convention: when the session script exits,
     /// the session is over and the compositor follows. The
@@ -737,6 +769,22 @@ pub struct CompState {
 /// position plus the positioner request, recomputed on map.
 /// One input-method popup — surface plus its protocol object;
 /// the object carries text_input_rectangle events to the client.
+/// One delivered input event awaiting the surface's visible
+/// response — starve_scan evaluates it two seconds on: no new
+/// commit by then means the client is wedged, and the dump
+/// carries the surface's whole landing state.
+pub struct InputProbe {
+    /// The surface the event was delivered to.
+    pub surf: wl_surface::WlSurface,
+    /// When the event went out.
+    pub at: std::time::Instant,
+    /// `commit_gen` at delivery — any advance means the client
+    /// is alive and answering.
+    pub gen: u64,
+    /// What was delivered ("button" / "key").
+    pub kind: &'static str,
+}
+
 pub struct ImPopup {
     pub surf: wl_surface::WlSurface,
     pub obj: input_method::ZwpInputPopupSurfaceV2,
@@ -882,23 +930,89 @@ impl CompState {
             .unwrap_or_else(|| "unknown".into())
     }
 
+    /// Record a delivered input event for the wedge probe —
+    /// starve_scan flags it if the surface still has not
+    /// committed two seconds later. Only toplevel windows are
+    /// tracked; the freeze signature is meaningless for
+    /// transient objects, and the record refreshes per surface
+    /// so only the latest delivery is awaited.
+    pub(crate) fn note_input_probe(&mut self, surf: &wl_surface::WlSurface, kind: &'static str) {
+        if !self.order.iter().any(|s| s.id() == surf.id()) {
+            return;
+        }
+        let Some(sd) = surf.data::<SurfaceData>() else {
+            return;
+        };
+        let gen = sd.commit_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(e) = self.input_probe.iter_mut().find(|e| e.surf.id() == surf.id()) {
+            e.at = std::time::Instant::now();
+            e.gen = gen;
+            e.kind = kind;
+            return;
+        }
+        if self.input_probe.len() < 64 {
+            self.input_probe.push(InputProbe {
+                surf: surf.clone(),
+                at: std::time::Instant::now(),
+                gen,
+                kind,
+            });
+        }
+    }
+
     /// Push all buffered outbound events to client sockets.
     pub fn flush_clients(&mut self) {
-        if let Some(d) = self.display.as_mut() {
-            let _ = d.flush_clients();
+        let Some(d) = self.display.as_mut() else {
+            return;
+        };
+        if d.flush_clients().is_ok() {
+            return;
+        }
+        // The batch flush failed: per-client flushes isolate the
+        // socket that would stall everyone behind it — each live
+        // client still gets its events out, and the offender is
+        // identified. A full buffer (WouldBlock) means the client
+        // is alive but stopped reading — the frozen-app state the
+        // input probe confirms from the delivery side. Other
+        // errors are disconnect noise and stay quiet.
+        let targets: Vec<_> = self
+            .client_names
+            .iter()
+            .map(|(id, n)| (id.clone(), n.clone()))
+            .collect();
+        for (cid, name) in targets {
+            let Err(e) = d.backend().flush(Some(cid.clone())) else {
+                continue;
+            };
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                continue;
+            }
+            let cool = self
+                .flush_mute
+                .get(&cid)
+                .map(|t| t.elapsed().as_secs() >= 10)
+                .unwrap_or(true);
+            if cool {
+                self.flush_mute.insert(cid, std::time::Instant::now());
+                tracing::warn!(
+                    client = %name,
+                    "client socket full — alive but stopped reading"
+                );
+            }
         }
     }
 
     /// Fire `done` on every queued frame callback — called by the
     /// backend right after a frame is presented.
     /// Key-repeat pump — backends call this once per frame tick.
-    /// Repeats are synthetic PRESS events only (400ms delay, 25Hz):
-    /// the press-only chain is what tells clients the key is still
-    /// down. Emitting release pairs — the earlier behavior — made
-    /// every held key flutter up/down at the repeat rate, which
-    /// games read as the key being constantly let go: two steps,
-    /// then dead input until re-pressed. The real release arrives
-    /// exactly once, when the user actually lifts the key.
+    /// Server-side repetition follows the spec's compositor-
+    /// takeover model: v10+ clients learned via repeat_info
+    /// rate=0 that they must not repeat themselves, and receive
+    /// the repeats as wl_keyboard.key in the repeated pseudo-
+    /// state (400ms delay, 25Hz — the desktop default cadence).
+    /// Older clients got a nonzero repeat_info instead and
+    /// repeat on their own. The real release arrives exactly
+    /// once, when the user actually lifts the key.
     pub fn repeat_tick(&mut self) {
         let (Some(key), Some(next)) = (self.repeat_key, self.repeat_next) else {
             return;
@@ -907,6 +1021,11 @@ impl CompState {
             return;
         }
         self.repeat_next = Some(Instant::now() + std::time::Duration::from_millis(40));
-        self.send_key(key, true);
+        // Repeated pseudo-state, never a forged press — clients
+        // must be able to tell machine repetition from physical
+        // input (games key off real press/release edges; toolkit
+        // clients repeat text input themselves when the server
+        // does not take over).
+        self.send_key_repeated(key);
     }
 }

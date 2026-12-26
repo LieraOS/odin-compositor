@@ -1,108 +1,75 @@
 // Copyright (C) 2026 Jörg Schröder
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Direct-scanout import — a DRM dumb buffer's dmabuf fd becomes
-//! a Vulkan LINEAR image the finished frame is copied into.
-//!
-//! Import direction, deliberately: the DRM driver allocates
-//! scanout memory in its own domain, so the framebuffer is
-//! CRTC-compatible by construction. Exporting Vulkan host
-//! memory the other way fails at `set_crtc` on drivers whose
-//! display engine can't scan generic system memory (observed:
-//! EINVAL on NVIDIA).
-//!
-//! The copy-based design: the scene renders into the device-local
-//! color attachment at VRAM speed, then ONE transfer copy moves
-//! the damaged region into scanout memory. The earlier design
-//! rendered the scene straight into the imported dumb BO — every
-//! draw pass then read and wrote uncached host memory across PCIe,
-//! which collapsed to multi-hundred-millisecond frames whenever
-//! the memory bus was busy (observed: 1.7 s frames during
-//! package unpacking on a GTX 1060). The copy moves each byte
-//! exactly once, and only for damage.
+//! Scanout-ring import — the direct-drain half of the Vulkan
+//! backend. Each ring slot is a DRM dumb BO exported as a
+//! PRIME dmabuf; this module imports that memory as a Vulkan
+//! STORAGE buffer plus the drain descriptor set targeting it.
+//! With the ring live, the drain compute dispatch writes the
+//! finished frame straight into the memory the CRTC scans —
+//! the readback-and-cpu-copy path never runs again.
 
-use super::context::VkContext;
 use anyhow::{Context, Result};
 use ash::vk;
-use std::os::fd::RawFd;
 
-/// A dumb BO imported as a copy-target image. Never rendered
-/// into directly — the scanout write is the post-pass transfer
-/// copy from the device-local color attachment.
-pub struct ScanImg {
-    pub image: vk::Image,
+use super::{VulkanBackend, PARITIES};
+
+/// One imported scanout BO — the Vulkan storage buffer the
+/// drain targets plus the descriptor set binding it.
+pub(crate) struct ScanoutImp {
+    pub buf: vk::Buffer,
     pub mem: vk::DeviceMemory,
-    /// Whether the image has been transitioned out of UNDEFINED —
-    /// the first copy's barrier must name UNDEFINED as the old
-    /// layout, every later one TRANSFER_DST_OPTIMAL, or contents
-    /// the parity still needs would be discarded.
-    pub layouted: bool,
+    pub ds: vk::DescriptorSet,
+    /// Row stride of the BO in pixels — pitch/4, fed into the
+    /// drain shader's uniform slot at record time.
+    pub stride_px: u32,
 }
 
-impl ScanImg {
-    /// Import `fd` (a LINEAR dmabuf for `w`×`h` BGRA at `pitch`
-    /// bytes per row) as a transfer-copy target. Returns an
-    /// error whenever the driver can't import this layout — the
-    /// caller then stays on the CPU-copy present path.
-    pub fn import(ctx: &VkContext, fd: RawFd, w: u32, h: u32, pitch: u32) -> Result<Self> {
-        if !ctx.has_modifier_ext || !ctx.has_dma_buf_ext {
-            anyhow::bail!("vulkan: modifier/dma-buf extension missing");
-        }
-        let dev = &ctx.device;
-        // The image is declared against the dmabuf's real layout:
-        // DRM_FORMAT_MOD_LINEAR, one plane, driver pitch.
-        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let planes = [vk::SubresourceLayout::default()
-            .offset(0)
-            .row_pitch(pitch as u64)
-            .size(0)
-            .array_pitch(0)
-            .depth_pitch(0)];
-        let mut mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-            .drm_format_modifier(0) // DRM_FORMAT_MOD_LINEAR
-            .plane_layouts(&planes);
-        let image = unsafe {
-            dev.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::B8G8R8A8_UNORM)
-                    .extent(vk::Extent3D {
-                        width: w,
-                        height: h,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                    // Copy destination only — the scene is never
-                    // rendered into scanout memory directly.
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED)
-                    .push_next(&mut ext_img)
-                    .push_next(&mut mod_info),
+impl VulkanBackend {
+    /// Import one dmabuf as a storage buffer — the probe's
+    /// exact sequence: query the fd's memory-type mask, intersect
+    /// with the buffer's requirements, allocate with the import
+    /// info chained. Ownership of `fd` moves to the driver on
+    /// success; on failure the caller still owns it.
+    fn import_bo(
+        &self,
+        fd: std::os::fd::RawFd,
+        size: usize,
+        stride_px: u32,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        let dev = &self.ctx.device;
+        let buf = unsafe {
+            dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size as u64)
+                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )
         }
-        .context("vkCreateImage (scanout import)")?;
-        let reqs = unsafe { dev.get_image_memory_requirements(image) };
-        // Imported memory: the dmabuf fd fills the allocation —
-        // any memory type the requirements allow is correct.
-        if reqs.memory_type_bits == 0 {
-            unsafe { dev.destroy_image(image, None) };
-            anyhow::bail!("scanout import: no allowed memory types");
+        .context("scanout vkCreateBuffer")?;
+        let reqs = unsafe { dev.get_buffer_memory_requirements(buf) };
+        let ext = ash::khr::external_memory_fd::Device::new(&self.ctx.instance, dev);
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if let Err(err) = unsafe {
+            ext.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                fd,
+                &mut fd_props,
+            )
+        } {
+            unsafe { dev.destroy_buffer(buf, None) };
+            return Err(err).context("scanout get_memory_fd_properties");
         }
-        let ty = reqs.memory_type_bits.trailing_zeros();
-        let dup = unsafe { libc::dup(fd) };
-        if dup < 0 {
-            unsafe { dev.destroy_image(image, None) };
-            anyhow::bail!("dup(dmabuf fd) failed");
+        let allowed = reqs.memory_type_bits & fd_props.memory_type_bits;
+        if allowed == 0 {
+            unsafe { dev.destroy_buffer(buf, None) };
+            anyhow::bail!("scanout import: no compatible memory type");
         }
+        let ty = allowed.trailing_zeros();
         let mut imp = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-            .fd(dup);
+            .fd(fd);
         let mem = unsafe {
             dev.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -115,157 +82,120 @@ impl ScanImg {
         let mem = match mem {
             Ok(m) => m,
             Err(err) => {
-                unsafe {
-                    dev.destroy_image(image, None);
-                    libc::close(dup);
-                }
-                return Err(err).context("vkAllocateMemory (dmabuf import)");
+                unsafe { dev.destroy_buffer(buf, None) };
+                return Err(err).context("scanout vkAllocateMemory (dmabuf import)");
             }
         };
-        if let Err(err) = unsafe { dev.bind_image_memory(image, mem, 0) } {
-            // A partial import must unwind completely — the
-            // caller falls back to the CPU-copy path and this
-            // state would leak otherwise.
+        if let Err(err) = unsafe { dev.bind_buffer_memory(buf, mem, 0) } {
             unsafe {
-                dev.destroy_image(image, None);
+                dev.destroy_buffer(buf, None);
                 dev.free_memory(mem, None);
             }
-            return Err(err).context("vkBindImageMemory (scanout import)");
+            return Err(err).context("scanout vkBindBufferMemory");
         }
-        Ok(Self {
-            image,
-            mem,
-            layouted: false,
-        })
-    }
-
-    pub fn destroy(&self, dev: &ash::Device) {
-        unsafe {
-            dev.destroy_image(self.image, None);
-            dev.free_memory(self.mem, None);
-        }
+        let _ = stride_px;
+        Ok((buf, mem))
     }
 }
 
-/// Record the scanout copy after the render pass: the finished
-/// frame moves from the device-local color attachment into the
-/// imported scanout image — one transfer operation per damage
-/// rect, batched into a single `vkCmdCopyImage` call.
-///
-/// `clip` limits the copy to damage rects (output-local pixels)
-/// — `None` copies the whole frame. Rects are clamped like the
-/// drain path does; overflowing the region table falls back to
-/// a full copy so no damage is ever skipped. The parity's
-/// accumulated clip guarantees every byte the flip can show is
-/// refreshed even though the copy itself is partial.
-pub fn record_scan_copy(
-    dev: &ash::Device,
-    cmd: vk::CommandBuffer,
-    color: vk::Image,
-    scan: &mut ScanImg,
-    w: u32,
-    h: u32,
-    clip: Option<&[(i32, i32, i32, i32)]>,
-) {
-    /// Mirrors the drain's slot ceiling — more damage rects than
-    /// this copies the full frame instead (correct, just larger).
-    const MAX_REGIONS: usize = 32;
-    let subresource = vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        base_mip_level: 0,
-        level_count: 1,
-        base_array_layer: 0,
-        layer_count: 1,
-    };
-    let scan_first_write = !scan.layouted;
-    let old_layout = if scan.layouted {
-        vk::ImageLayout::TRANSFER_DST_OPTIMAL
-    } else {
-        vk::ImageLayout::UNDEFINED
-    };
-    unsafe {
-        // One barrier batch covers both images: RP writes on the
-        // color attachment become transfer-readable, the scanout
-        // image lands in its copy layout. The color image stays
-        // in GENERAL throughout — same convention the drain uses.
-        dev.cmd_pipeline_barrier(
-            cmd,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .image(color)
-                    .subresource_range(subresource),
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(old_layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(scan.image)
-                    .subresource_range(subresource),
-            ],
-        );
-        scan.layouted = true;
-        let layers = vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let region = |x0: i32, y0: i32, x1: i32, y1: i32| {
-            vk::ImageCopy::default()
-                .src_subresource(layers)
-                .src_offset(vk::Offset3D { x: x0, y: y0, z: 0 })
-                .dst_subresource(layers)
-                .dst_offset(vk::Offset3D { x: x0, y: y0, z: 0 })
-                .extent(vk::Extent3D {
-                    width: (x1 - x0) as u32,
-                    height: (y1 - y0) as u32,
-                    depth: 1,
-                })
-        };
-        let full = || region(0, 0, w as i32, h as i32);
-        let mut regions: Vec<vk::ImageCopy> = Vec::new();
-        // A never-written scanout image must be covered whole:
-        // anything outside a clipped first copy would keep the
-        // undefined contents the UNDEFINED transition permits.
-        match if scan_first_write { None } else { clip } {
-            Some(rects) if rects.len() <= MAX_REGIONS => {
-                for &(rx, ry, rw, rh) in rects {
-                    let x0 = rx.max(0);
-                    let y0 = ry.max(0);
-                    let x1 = rx.saturating_add(rw).clamp(0, w as i32);
-                    let y1 = ry.saturating_add(rh).clamp(0, h as i32);
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    regions.push(region(x0, y0, x1, y1));
+impl VulkanBackend {
+    /// Trait implementation lives in render.rs's impl block —
+    /// this is the workhorse: import every ring slot, build its
+    /// drain descriptor, and only report success when ALL slots
+    /// landed (a partial ring would strand the parity mapping).
+    pub(crate) fn scanout_import_all(
+        &mut self,
+        bos: &[(std::os::fd::RawFd, usize, usize)],
+    ) -> bool {
+        if bos.len() != PARITIES {
+            tracing::warn!(
+                got = bos.len(),
+                want = PARITIES,
+                "scanout ring size != parities — copy path stays"
+            );
+            return false;
+        }
+        let mut imps: Vec<ScanoutImp> = Vec::new();
+        for &(fd, pitch, size) in bos {
+            // The import consumes a dup, never the output's own
+            // fd — failure or success, the ring's prime fd stays
+            // the output's business.
+            let dup = unsafe { libc::dup(fd) };
+            if dup < 0 {
+                tracing::warn!("scanout import: dup failed — copy path stays");
+                self.scanout_free(&mut imps);
+                return false;
+            }
+            match self.import_bo(dup, size, (pitch / 4) as u32) {
+                Ok((buf, mem)) => {
+                    let ds = match self.drain.alloc_ds(
+                        &self.ctx.device,
+                        self.pipe.sampler,
+                        self.target.color.view,
+                        buf,
+                        size as u64,
+                    ) {
+                        Ok(ds) => ds,
+                        Err(err) => {
+                            tracing::warn!(?err, "scanout drain ds alloc failed");
+                            unsafe {
+                                self.ctx.device.destroy_buffer(buf, None);
+                                self.ctx.device.free_memory(mem, None);
+                            }
+                            self.scanout_free(&mut imps);
+                            return false;
+                        }
+                    };
+                    imps.push(ScanoutImp {
+                        buf,
+                        mem,
+                        ds,
+                        stride_px: (pitch / 4) as u32,
+                    });
                 }
-                if regions.is_empty() {
-                    regions.push(full());
+                Err(err) => {
+                    unsafe { libc::close(dup) };
+                    tracing::warn!(?err, "scanout BO import failed — copy path stays");
+                    self.scanout_free(&mut imps);
+                    return false;
                 }
             }
-            _ => regions.push(full()),
         }
-        dev.cmd_copy_image(
-            cmd,
-            color,
-            vk::ImageLayout::GENERAL,
-            scan.image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &regions,
+        tracing::info!(
+            slots = imps.len(),
+            "scanout ring imported — direct drain active, cpu copy eliminated"
         );
-        // No trailing barrier: the scanout image never leaves
-        // TRANSFER_DST_OPTIMAL again, and the next frame's copy
-        // re-orders itself through the same barrier pair. The
-        // CRTC reads the memory outside Vulkan's visibility
-        // rules — ordering against the flip is the fence's job.
+        self.scanout = imps;
+        true
+    }
+
+    /// Free a partially built import vector — error paths only.
+    fn scanout_free(&self, imps: &mut Vec<ScanoutImp>) {
+        for it in imps.drain(..) {
+            unsafe {
+                self.ctx.device.destroy_buffer(it.buf, None);
+                self.ctx.device.free_memory(it.mem, None);
+            }
+        }
+    }
+
+    /// Drop the live ring — mode change or teardown. The device
+    /// is idle when this runs (the caller guarantees no drain
+    /// is in flight: teardown does device_wait_idle first, and
+    /// mode changes happen between frames on the one loop).
+    pub(crate) fn scanout_destroy(&mut self) {
+        let imps = std::mem::take(&mut self.scanout);
+        for it in imps {
+            unsafe {
+                self.ctx.device.destroy_buffer(it.buf, None);
+                self.ctx.device.free_memory(it.mem, None);
+            }
+        }
+        tracing::info!("scanout ring dropped — copy path re-engaged");
+    }
+
+    /// True while the direct-drain ring is imported and usable.
+    pub(crate) fn scanout_active(&self) -> bool {
+        !self.scanout.is_empty()
     }
 }

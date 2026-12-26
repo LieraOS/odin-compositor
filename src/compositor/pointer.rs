@@ -325,6 +325,7 @@ impl CompState {
                 .map(|(s, _, _)| self.popups.iter().any(|p| p.grabbed && p.surf.id() == s.id()))
                 .unwrap_or(false);
             if !inside_popup && self.popup_grab_active() {
+                tracing::info!(x, y, "press dismissed grabbed popups");
                 // Popups leave the scene — repaint their
                 // footprints with the live buffer size (menus
                 // grow past their creation-time positioner size),
@@ -351,24 +352,28 @@ impl CompState {
             // click belongs to the compositor's frame, never to
             // the client surface inside it.
             if self.ssd_button(x, y) {
+                tracing::info!(x, y, button, "press claimed by ssd chrome");
                 return;
             }
             // A pushed scene prop claims the left button first —
             // the click becomes a PropActivated bus signal, never
             // a client event or a camera grab.
             if self.spatial_prop_press(button, x, y) {
+                tracing::info!(x, y, button, "press claimed by scene prop");
                 return;
             }
             // Empty scene space claims the right button for
             // swipe-flight — inside the city the camera owns
             // this gesture, never the desktop menu.
             if self.spatial_fly_press(button, x, y) {
+                tracing::info!(x, y, button, "press claimed by swipe-flight");
                 return;
             }
             // Empty scene space claims the left button for the
             // camera orbit — billboard clicks fall through to
             // the normal window path untouched.
             if self.spatial_orbit_press(button, x, y) {
+                tracing::info!(x, y, button, "press claimed by camera orbit");
                 return;
             }
             if let Some((surf, lx, ly)) = self.hit_window(x, y) {
@@ -392,7 +397,7 @@ impl CompState {
                     .iter()
                     .filter(|p| self.client_matches(&surf, p.client()))
                     .count();
-                tracing::debug!(
+                tracing::info!(
                     x,
                     y,
                     lx,
@@ -427,6 +432,11 @@ impl CompState {
                     self.raise(&surf);
                     self.set_kbd_focus(Some(surf));
                 }
+            } else {
+                // The press found no window — on a live desktop
+                // that means a covered/stacked-away click and is
+                // exactly the datum an activation hunt needs.
+                tracing::info!(x, y, button, "pointer press hit no window");
             }
         }
         // The implicit grab decides the target, not the
@@ -467,6 +477,9 @@ impl CompState {
                         p.frame();
                     }
                 }
+            }
+            if pressed {
+                self.note_input_probe(&surf, "button");
             }
         }
         // The final release ends the implicit grab — and the

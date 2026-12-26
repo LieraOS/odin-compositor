@@ -9,7 +9,6 @@
 //! `set_mode` means the DRM side itself refused — the caller
 //! reconciles the layout back to hardware truth.
 
-use drm::buffer::Buffer as _;
 use drm::control::Device as ControlDevice;
 use std::os::fd::{AsFd, AsRawFd};
 
@@ -47,39 +46,30 @@ impl Output {
             self.map_ptr = std::ptr::null_mut();
             self.map_pitch = 0;
         }
-        let scan_pitches: Vec<usize> = self.scan_dbs.iter().map(|d| d.pitch() as usize).collect();
-        for (i, p) in self.scan_maps.drain(..).enumerate() {
-            if !p.is_null() {
-                unsafe {
-                    libc::munmap(p as *mut libc::c_void, scan_pitches[i] * old_h);
-                }
-            }
-        }
-        for fb in self.scan_fbs.drain(..) {
-            let _ = self.card.destroy_framebuffer(fb);
-        }
-        for db in self.scan_dbs.drain(..) {
-            let _ = self.card.destroy_dumb_buffer(db);
-        }
         if let Some(fb) = self.fb.take() {
             let _ = self.card.destroy_framebuffer(fb);
         }
         if let Some(db) = self.dumb.take() {
             let _ = self.card.destroy_dumb_buffer(db);
         }
+        // The scanout ring is mode-sized too — every BO, its fb
+        // and its renderer import dies with the old mode. The
+        // renderer side drops with the backend rebuild below.
+        for bo in self.scanout_ring.drain(..) {
+            let _ = self.card.destroy_framebuffer(bo.fb);
+            let _ = self.card.destroy_dumb_buffer(bo.db);
+        }
+        self.scanout_scanning = None;
+        self.scanout_pending = None;
         // Imported client fbs are mode-sized too — a remodeset
         // invalidates them like the scan parities.
         self.clear_direct_fbs();
         self.direct_dead = false;
         self.mode = mode;
-        // Next frame re-runs the full modeset path — direct
-        // scanout re-probes (BOs are mode-sized), damage starts
+        // Next frame re-runs the full modeset path — damage starts
         // clean, no staged frame may present against old state.
         self.crtc_set = false;
         self.last_fb = None;
-        self.flipped_parity = None;
-        self.scanout_mismatch = 0;
-        self.scan_tried = false;
         super::scanout_share::drop_entry(self);
         self.staged = None;
         self.pending_damage.clear();
@@ -93,7 +83,16 @@ impl Output {
                 oy: self.origin.1,
                 name: self.name.clone(),
                 spatial: false,
+                scanout_mask: 0,
             },
+        );
+        // Rebuild the ring against the fresh backend — same
+        // whole-or-nothing contract as at output creation.
+        self.scanout_ring = super::output_new::build_scanout_ring(
+            &self.card,
+            self.backend.as_mut(),
+            w,
+            h,
         );
         tracing::info!(output = %self.name, w, h, hz = mode.vrefresh(), "output re-modeset queued");
         true
@@ -170,6 +169,8 @@ pub fn apply_outops(state: &mut super::eventloop::CompState) {
                             let _ = out.card.set_crtc(out.crtc, None, (0, 0), &[], None);
                             out.crtc_set = false;
                             out.last_fb = None;
+                            out.scanout_scanning = None;
+                            out.scanout_pending = None;
                         }
                     }
                 }

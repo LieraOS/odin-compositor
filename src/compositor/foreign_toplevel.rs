@@ -239,6 +239,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, wl_surface::WlSurface> for CompState 
                 // raise/focus alone leaves it hidden while the
                 // taskbar entry stays clickable (same fix
                 // activate_with_token applies).
+                tracing::info!(surf = surf.id().protocol_id(),
+                    "foreign-toplevel activate");
                 sd.minimized
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 state.raise(&surf);

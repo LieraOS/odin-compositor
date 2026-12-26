@@ -324,11 +324,16 @@ pub fn apply_requests(xwm: &mut Xwm, comp: &mut CompState) {
     for r in reqs {
         match r {
             XReq::Activate(w) => {
-                if w != 0 {
-                    xwm.conn
-                        .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME)
-                        .ok();
-                }
+                // The focus window goes with EVERY activation,
+                // zero included: SetInputFocus(None) is the X11
+                // way to unfocus — without it the last X window
+                // keeps the input focus forever, never receives
+                // FocusOut and paints itself lit no matter where
+                // the Wayland focus actually went (the Firefox
+                // always-bright bug).
+                xwm.conn
+                    .set_input_focus(InputFocus::PARENT, w, x11rb::CURRENT_TIME)
+                    .ok();
                 xwm.conn
                     .change_property32(
                         PropMode::REPLACE,

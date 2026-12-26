@@ -40,6 +40,11 @@ pub fn drain(state: &mut super::eventloop::CompState) {
             // state can reach the lessee's framebuffers.
             out.crtc_set = false;
             out.last_fb = None;
+            // The lessee scanned its own buffers — no ring slot
+            // has been on this CRTC since, whatever the
+            // bookkeeping last recorded.
+            out.scanout_scanning = None;
+            out.scanout_pending = None;
             state.comp.dirty = true;
         }
     }

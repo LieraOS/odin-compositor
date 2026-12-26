@@ -71,23 +71,23 @@ impl Drain {
         let ds_pool = unsafe {
             dev.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(8)
+                    .max_sets(16)
                     .pool_sizes(&[
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::SAMPLED_IMAGE,
-                            descriptor_count: 8,
+                            descriptor_count: 16,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::SAMPLER,
-                            descriptor_count: 8,
+                            descriptor_count: 16,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::STORAGE_BUFFER,
-                            descriptor_count: 8,
+                            descriptor_count: 16,
                         },
                         vk::DescriptorPoolSize {
                             ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                            descriptor_count: 8,
+                            descriptor_count: 16,
                         },
                     ]),
                 None,
@@ -231,6 +231,7 @@ impl Drain {
         dst_buf: vk::Buffer,
         w: u32,
         h: u32,
+        stride_px: u32,
         clip: Option<&[(i32, i32, i32, i32)]>,
     ) {
         unsafe {
@@ -258,10 +259,12 @@ impl Drain {
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             // Slot writes land in persistent-mapped coherent memory
             // at record time; the submit boundary orders them before
-            // the GPU reads them at dispatch.
+            // the GPU reads them at dispatch. Layout per slot:
+            // [x, y, stride, pad] — the uniform struct reads the
+            // first three words.
             let slot = |i: usize, off: [u32; 2]| {
-                (self.params.ptr.add(i * self.slot_stride as usize) as *mut [u32; 2])
-                    .write_unaligned(off)
+                (self.params.ptr.add(i * self.slot_stride as usize) as *mut [u32; 4])
+                    .write_unaligned([off[0], off[1], stride_px, 0])
             };
             match clip {
                 None => {

@@ -111,7 +111,7 @@ impl Output {
             "udev output ready"
         );
         let (mw, mh) = mode.size();
-        let backend = crate::renderer::create(
+        let mut backend = crate::renderer::create(
             card.as_fd().as_raw_fd(),
             crate::renderer::OutputSpec {
                 w: mw as u32,
@@ -120,8 +120,19 @@ impl Output {
                 oy: origin.1,
                 name: conn_name.to_string(),
                 spatial: false,
+                scanout_mask: 0,
             },
         );
+        // Direct-drain scanout ring — shared with the remodeset
+        // path; empty ring means the cpu-copy fallback owns
+        // this output.
+        let scanout_ring = build_scanout_ring(&card, backend.as_mut(), mw as u32, mh as u32);
+        if scanout_ring.is_empty() {
+            tracing::info!(
+                conn = conn_name,
+                "scanout ring unavailable — cpu-copy present path"
+            );
+        }
         // Atomic-KMS capability probe — reads what VRR/HDR/fence
         // plumbing the driver exposes; groundwork for the atomic
         // commit path, logged once per output. The VRR_ENABLED
@@ -162,13 +173,7 @@ impl Output {
             map_ptr: std::ptr::null_mut(),
             map_pitch: 0,
             hwcursor: super::hwcursor::HwCursor::new(),
-            scan_fbs: Vec::new(),
-            scan_tried: false,
-            scan_dbs: Vec::new(),
-            scan_maps: Vec::new(),
             scanout_share: None,
-            flipped_parity: None,
-            scanout_mismatch: 0,
             atomic,
             direct_fbs: Vec::new(),
             direct_buf: None,
@@ -179,6 +184,82 @@ impl Output {
             vrr_prop,
             vrr_on: false,
             leased: false,
+            scanout_ring,
+            scanout_scanning: None,
+            scanout_pending: None,
         })
     }
+}
+
+/// Build the direct-drain scanout ring for an output — PARITIES
+/// dumb BOs, each exported as a PRIME dmabuf and imported by the
+/// renderer as its per-parity drain target. With the ring live
+/// the GPU writes composited frames straight into scanout memory
+/// and presenting is a pure flip: no CPU copy, ever. Any failure
+/// — allocation, export, import — tears down what was built and
+/// returns empty: the standard shape either lands whole or the
+/// cpu-copy fallback stays in charge. Shared by output creation
+/// and the remodeset path.
+pub(crate) fn build_scanout_ring(
+    card: &super::render::Card,
+    backend: &mut dyn crate::renderer::Backend,
+    w: u32,
+    h: u32,
+) -> Vec<super::render::ScanoutBo> {
+    use drm::buffer::Buffer as _;
+    let mut bos = Vec::new();
+    for _ in 0..crate::renderer::vulkan::PARITIES {
+        let built = (|| -> Option<super::render::ScanoutBo> {
+            let mut db = card
+                .create_dumb_buffer((w, h), drm::buffer::DrmFourcc::Xrgb8888, 32)
+                .ok()?;
+            let fb = card.add_framebuffer(&db, 24, 32).ok()?;
+            let pitch = db.pitch() as usize;
+            let map_ptr = match card.map_dumb_buffer(&mut db) {
+                Ok(mut map) => {
+                    let p = map.as_mut().as_mut_ptr();
+                    // Same lifetime trick as the fallback BO —
+                    // the mapping lives for the rest of the run.
+                    std::mem::forget(map);
+                    p
+                }
+                Err(_) => return None,
+            };
+            let prime = card
+                .buffer_to_prime_fd(db.handle(), libc::O_CLOEXEC as u32)
+                .ok()?;
+            Some(super::render::ScanoutBo {
+                db,
+                fb,
+                map_ptr,
+                pitch,
+                prime,
+            })
+        })();
+        match built {
+            Some(bo) => bos.push(bo),
+            None => {
+                // Partial rings are useless — parity i must map
+                // to slot i for every i. Destroy what was built
+                // so failed setups don't leak kernel objects.
+                for bo in bos.drain(..) {
+                    let _ = card.destroy_framebuffer(bo.fb);
+                    let _ = card.destroy_dumb_buffer(bo.db);
+                }
+                return Vec::new();
+            }
+        }
+    }
+    let triples: Vec<(std::os::fd::RawFd, usize, usize)> = bos
+        .iter()
+        .map(|bo| (bo.prime.as_raw_fd(), bo.pitch, bo.pitch * h as usize))
+        .collect();
+    if backend.scanout_import(&triples) {
+        return bos;
+    }
+    for bo in bos.drain(..) {
+        let _ = card.destroy_framebuffer(bo.fb);
+        let _ = card.destroy_dumb_buffer(bo.db);
+    }
+    Vec::new()
 }
