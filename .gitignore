@@ -1,6 +1,10 @@
 # Rust build artifacts
 /target
 
+# Built packages and archived old versions — never committed,
+# same rule as the Ragnar tree.
+*.deb
+
 # Local VM test harness — disk images, ISOs, logs and QEMU
 # sockets are multi-GB and machine-specific, never committed.
 /vm
