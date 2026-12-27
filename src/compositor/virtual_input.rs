@@ -52,13 +52,20 @@ impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for CompState {
 impl Dispatch<ZwlrVirtualPointerV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         ptr: &ZwlrVirtualPointerV1,
         request: vp::Request,
         _: &(),
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        // Sandboxed clients must not inject input — the object is
+        // born because it must be, then every event is dropped.
+        // No refusal semantic exists in this protocol, so silent
+        // inertness is the safe answer (same as virtual keyboard).
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         match request {
             // Deltas accumulate onto the live pointer position —
             // same path as a hardware relative event.

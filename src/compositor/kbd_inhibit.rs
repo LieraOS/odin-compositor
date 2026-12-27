@@ -27,7 +27,7 @@ pub use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyb
 impl Dispatch<KbdInhibitManager, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &KbdInhibitManager,
         request: ksim::Request,
         _: &(),
@@ -40,6 +40,13 @@ impl Dispatch<KbdInhibitManager, ()> for CompState {
                     id,
                     surface.clone(),
                 );
+                // Sandboxed clients must not swallow compositor
+                // shortcuts — the object is born because it must
+                // be, but it never attaches to the surface, so no
+                // inhibition ever activates.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 if let Some(sd) = surface.data::<SurfaceData>() {
                     *sd.kbd_inhibitor.lock().unwrap() = Some(obj.clone());
                     // Already focused → activate immediately; the

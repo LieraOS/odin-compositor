@@ -20,7 +20,7 @@ use super::{CompState, SurfaceData};
 impl Dispatch<ZwlrLayerShellV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ZwlrLayerShellV1,
         request: ls::Request,
         _: &(),
@@ -36,6 +36,18 @@ impl Dispatch<ZwlrLayerShellV1, ()> for CompState {
                 ..
             } => {
                 let obj = init.init::<ZwlrLayerSurfaceV1, ()>(id, ());
+                // Sandboxed clients must not place shell surfaces:
+                // overlay layers can cover the whole screen and
+                // impersonate any desktop UI — panels, lock
+                // prompts, everything. The object is born because
+                // it must be, but it is never registered: no
+                // configure, no mapping, no scene entry — the
+                // surface simply never appears (commit_layer
+                // returns early for unregistered surfaces).
+                if super::sandbox::sandboxed(client) {
+                    tracing::info!("layer surface from sandboxed client held inert");
+                    return;
+                }
                 let kind = match layer {
                     WEnum::Value(ls::Layer::Background) => LayerKind::Background,
                     WEnum::Value(ls::Layer::Bottom) => LayerKind::Bottom,

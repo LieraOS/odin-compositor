@@ -24,12 +24,20 @@ impl GlobalDispatch<ExtWorkspaceManagerV1, ()> for CompState {
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
-        _: &Client,
+        client: &Client,
         resource: New<ExtWorkspaceManagerV1>,
         _: &(),
         init: &mut DataInit<'_, Self>,
     ) {
         let mgr = init.init::<ExtWorkspaceManagerV1, ()>(resource, ());
+        // Sandboxed clients must not inspect or steer workspaces:
+        // the object is born because it must be, but skipping
+        // announce keeps it permanently empty — and without
+        // registration every commit/stop request no-ops on the
+        // missing client record.
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         state.ws_announce(&mgr);
         info!("workspace manager bound");
     }

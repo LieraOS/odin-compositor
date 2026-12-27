@@ -162,7 +162,7 @@ impl Dispatch<WpDrmLeaseConnectorV1, ConnData> for CompState {
 impl Dispatch<WpDrmLeaseRequestV1, ReqData> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         res: &WpDrmLeaseRequestV1,
         request: dlr::Request,
         data: &ReqData,
@@ -215,6 +215,14 @@ impl Dispatch<WpDrmLeaseRequestV1, ReqData> for CompState {
                         ..LeaseHold::default()
                     }),
                 );
+                // Sandboxed clients never lease DRM connectors —
+                // direct scanout hardware access is a host
+                // privilege. `finished` without a lease fd is the
+                // protocol's own denial answer.
+                if super::sandbox::sandboxed(client) {
+                    lease.finished();
+                    return;
+                }
                 info!(connectors = ?list, "drm lease request submitted");
                 // The backend tick performs the ioctl against the
                 // real output — grant → lease_fd, deny → finished.

@@ -104,6 +104,36 @@ linken Output, Floating auf dem rechten](docs/screenshot.png)
   Screen-Sharing in Videocalls läuft damit auf dem
   üblichen Portal-Weg, sobald dieses Backend installiert ist
 
+## Sandbox-Grenze
+
+Clients, die über `wp_security_context_v1` getaggt sind —
+heute Flatpak-Apps, künftig jede Sandbox-Engine — wird die
+privilegierte Protokollfläche des Compositors verwehrt.
+Die Menge folgt der wlroots/sway-Referenzgrenze:
+
+- Bildschirm- und Fensteraufzeichnung (`zwlr_screencopy`,
+  `ext_image_copy_capture`) scheitert ehrlich auf der
+  Leitung
+- Zwischenablage-Kontrolle (`zwlr`/`ext_data_control`)
+  bleibt in beide Richtungen stumm
+- Eingabe-Injektion (virtuelle Tastatur/Pointer) wird
+  verworfen
+- Layer-Shell-Flächen mappen nie — Overlays können keine
+  Desktop-UI imitieren
+- Session-Lock, Input-Method, Output-Management und
+  -Power, Gamma-Kontrolle, Tastatur-/Input-Inhibition,
+  DRM-Leasing, Foreign-Toplevel-, Workspace- und
+  xdg-output-Feeds werden abgelehnt oder inert gehalten
+
+Reguläre App-Protokolle — xdg-shell, die normale
+Zwischenablage, Texteingabe, Tablet, dmabuf — sind
+unberührt, ebenso jeder Host-Client: Portale vermitteln
+Capture und Sharing für Sandboxed-Apps mit Nutzerzustimmung,
+Shell-Komponenten behalten ihren privilegierten Zugriff.
+Die Enforcement-Entscheidungen leben in
+`compositor/sandbox.rs`, ein Prädikat für alle
+Protokollmodule.
+
 ## Voraussetzungen
 
 - Linux mit `seatd` (oder einem anderen funktionierenden

@@ -100,7 +100,7 @@ impl Dispatch<ZwlrGammaControlManagerV1, ()> for CompState {
 impl Dispatch<ZwlrGammaControlV1, GammaCtl> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         ctl: &ZwlrGammaControlV1,
         request: gc::Request,
         output: &GammaCtl,
@@ -109,6 +109,13 @@ impl Dispatch<ZwlrGammaControlV1, GammaCtl> for CompState {
     ) {
         match request {
             gc::Request::SetGamma { fd } => {
+                // Sandboxed clients must not manipulate display
+                // output — `failed` is the protocol's own answer
+                // for a ramp that cannot be applied.
+                if super::sandbox::sandboxed(client) {
+                    ctl.failed();
+                    return;
+                }
                 // The fd carries 3×GAMMA_SIZE u16 in r,g,b order —
                 // a short or unreadable table fails the request.
                 // pread because the client's write left the file

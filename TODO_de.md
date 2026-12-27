@@ -92,6 +92,27 @@ Live-Verifikation und die sequenzierte Roadmap.
 
 ## Gelandet, Live-Verifikation ausstehend
 
+- **Sandbox-Grenze für privilegierte Protokolle** — über
+  `wp_security_context_v1` getaggte Clients (flatpak und
+  künftige Sandbox-Engines) wird die privilegierte
+  Protokollfläche jetzt verwehrt, entlang der
+  wlroots/sway-Referenzmenge: Bildschirmaufzeichnung
+  antwortet `failed`/`stopped`, Zwischenablage-Kontrolle
+  bleibt in beide Richtungen stumm, virtuelle Eingabe wird
+  verworfen, Layer-Flächen mappen nie, Session-Lock wird
+  per `finished` abgelehnt, Input-Method-/Foreign-Toplevel-/
+  Workspace-/xdg-output-Feeds starten nie,
+  Output-Management scheitert bei apply/test, Gamma
+  scheitert, Power-/Input-Inhibit/Keyboard-Inhibit/
+  DRM-Lease bleiben inert. Host-Clients — alles auf dem
+  Haupt-Socket, Portale eingeschlossen — sind unberührt.
+  Das Enforcement arbeitet auf Request-Ebene
+  (wayland-server kann Registry-Globals nicht pro Client
+  filtern) und ist durch die Policy-Unit-Tests in
+  `compositor/sandbox.rs` abgesichert. Offen:
+  Live-Verifikation mit einem echten Flatpak — Capture
+  muss in der Sandbox scheitern, während der Portal-Pfad
+  und jede Host-Shell-Komponente weiter funktionieren.
 - **Video-Freeze / Firefox-Pacing** — Subsurface-Frame-
   Callbacks werden rekursiv bei Present gedrained; der
   Nested-Repro (Subvideo-Batterie) beweist den

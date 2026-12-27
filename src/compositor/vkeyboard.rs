@@ -56,6 +56,14 @@ impl Dispatch<ZwpVirtualKeyboardV1, VkData> for CompState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        // Sandboxed clients must not inject input — the object
+        // exists because objects must be born, but everything it
+        // sends is dropped. The protocol carries no refusal
+        // semantic, so silent inertness is the only answer that
+        // neither leaks keystrokes nor kills the client.
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         match request {
             vk::Request::Keymap { format, fd, size } => {
                 // Read the keymap off the client's fd — invalid

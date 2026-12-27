@@ -151,7 +151,7 @@ fn commit(state: &mut CompState, cfg: &CfgData) {
 impl Dispatch<ZwlrOutputConfigurationV1, CfgData> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         cfg_obj: &ZwlrOutputConfigurationV1,
         request: omc::Request,
         cfg: &CfgData,
@@ -179,7 +179,12 @@ impl Dispatch<ZwlrOutputConfigurationV1, CfgData> for CompState {
                 cfg.pending.lock().unwrap().insert(name, rec);
             }
             omc::Request::Apply => {
-                if cfg.base_serial != state.om_serial {
+                // Sandboxed clients must not reconfigure the
+                // display layout — `failed` is the protocol's own
+                // honest answer, a silent ignore would violate it.
+                if super::sandbox::sandboxed(client) {
+                    cfg_obj.failed();
+                } else if cfg.base_serial != state.om_serial {
                     cfg_obj.cancelled(); // layout moved under the client
                 } else if validate(state, cfg).is_err() {
                     cfg_obj.failed();
@@ -189,7 +194,9 @@ impl Dispatch<ZwlrOutputConfigurationV1, CfgData> for CompState {
                 }
             }
             omc::Request::Test => {
-                if cfg.base_serial != state.om_serial {
+                if super::sandbox::sandboxed(client) {
+                    cfg_obj.failed();
+                } else if cfg.base_serial != state.om_serial {
                     cfg_obj.cancelled();
                 } else if validate(state, cfg).is_err() {
                     cfg_obj.failed();

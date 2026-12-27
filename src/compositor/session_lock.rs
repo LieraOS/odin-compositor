@@ -119,7 +119,7 @@ impl CompState {
 impl Dispatch<ExtSessionLockManagerV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ExtSessionLockManagerV1,
         request: esm::Request,
         _: &(),
@@ -128,6 +128,14 @@ impl Dispatch<ExtSessionLockManagerV1, ()> for CompState {
     ) {
         if let esm::Request::Lock { id } = request {
             let obj = init.init::<ExtSessionLockV1, ()>(id, ());
+            // Sandboxed clients must never lock the session: lock
+            // surfaces are client-drawn, so a hostile lock would
+            // be a perfect phishing kit for the unlock prompt.
+            // `finished` is the protocol's own refusal answer.
+            if super::sandbox::sandboxed(client) {
+                obj.finished();
+                return;
+            }
             if state.lock.is_some() {
                 // Only one lock at a time — the second client gets
                 // an immediate finished and no state.

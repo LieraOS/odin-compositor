@@ -95,6 +95,33 @@ output, floating on the right](docs/screenshot.png)
   works the standard portal way once that backend is
   installed
 
+## Sandbox boundary
+
+Clients tagged through `wp_security_context_v1` — flatpak
+apps today, any sandbox engine tomorrow — are denied the
+compositor's privileged protocol surface. The set mirrors
+the wlroots/sway reference boundary:
+
+- screen and window capture (`zwlr_screencopy`,
+  `ext_image_copy_capture`) fails honestly on the wire
+- clipboard control (`zwlr`/`ext_data_control`) stays
+  silent in both directions
+- input injection (virtual keyboard/pointer) is dropped
+- layer-shell surfaces never map, so overlays cannot
+  impersonate desktop UI
+- session lock, input method, output management and
+  power, gamma control, keyboard/input inhibition,
+  DRM leasing, foreign-toplevel, workspace and
+  xdg-output feeds are refused or held inert
+
+Regular app protocols — xdg-shell, the standard clipboard,
+text input, tablet, dmabuf — are unaffected, and so is
+every host client: portals mediate capture and sharing
+for sandboxed apps with user consent, shell components
+keep their privileged access. Enforcement decisions live
+in `compositor/sandbox.rs`, one predicate for every
+protocol module.
+
 ## Requirements
 
 - Linux with `seatd` (or another working libseat backend)

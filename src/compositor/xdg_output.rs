@@ -23,7 +23,7 @@ pub use wayland_protocols::xdg::xdg_output::zv1::server::zxdg_output_manager_v1:
 impl Dispatch<ZxdgOutputManagerV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ZxdgOutputManagerV1,
         request: xom::Request,
         _: &(),
@@ -33,6 +33,16 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for CompState {
         match request {
             xom::Request::GetXdgOutput { id, output } => {
                 let xo = init.init::<ZxdgOutputV1, ()>(id, ());
+                // Sandboxed clients receive no output descriptors:
+                // logical layout and stable connector names are
+                // part of the privileged output surface (same set
+                // wlroots/sway withholds). The object is born
+                // because it must be, then stays silent — clients
+                // degrade to plain wl_output geometry, which is
+                // the correct sandboxed view.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 // The object must describe the wl_output it was
                 // queried for — its bound resource carries the
                 // connector name as udata, resolving to that

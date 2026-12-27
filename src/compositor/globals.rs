@@ -377,12 +377,20 @@ impl GlobalDispatch<foreign_toplevel::ZwlrForeignToplevelManager, ()> for CompSt
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
-        _: &Client,
+        client: &Client,
         resource: wayland_server::New<foreign_toplevel::ZwlrForeignToplevelManager>,
         _: &(),
         init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let mgr = init.init::<foreign_toplevel::ZwlrForeignToplevelManager, ()>(resource, ());
+        // Sandboxed clients must not see or steer other windows:
+        // titles leak what the user does, handle requests activate
+        // and close foreign toplevels. The manager object is born
+        // because it must be, but it never joins the feed — no
+        // replay, no announces, hence no handles at all.
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         state.ft_managers.push(mgr.clone());
         state.ft_replay(&mgr);
     }
@@ -394,12 +402,17 @@ impl GlobalDispatch<ext_ftl::ExtForeignToplevelList, ()> for CompState {
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
-        _: &Client,
+        client: &Client,
         resource: wayland_server::New<ext_ftl::ExtForeignToplevelList>,
         _: &(),
         init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let list = init.init::<ext_ftl::ExtForeignToplevelList, ()>(resource, ());
+        // Sandboxed clients must not enumerate other windows —
+        // same inert-registration policy as the zwlr manager.
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         state.ext_ftl_lists.push(list.clone());
         state.ext_ftl_replay(&list);
     }
@@ -428,12 +441,19 @@ impl GlobalDispatch<output_mgmt::ZwlrOutputManager, ()> for CompState {
     fn bind(
         state: &mut Self,
         _: &DisplayHandle,
-        _: &Client,
+        client: &Client,
         resource: wayland_server::New<output_mgmt::ZwlrOutputManager>,
         _: &(),
         init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let mgr = init.init::<output_mgmt::ZwlrOutputManager, ()>(resource, ());
+        // Sandboxed clients get no output-management feed — no
+        // heads to reference, so no configuration objects with
+        // any effect. Apply/test are refused separately on the
+        // write path regardless (output_config.rs).
+        if super::sandbox::sandboxed(client) {
+            return;
+        }
         state.om_managers.push(mgr.clone());
         state.om_replay(&mgr);
     }

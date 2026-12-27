@@ -69,7 +69,16 @@ impl Dispatch<ZwlrInputInhibitManagerV1, ()> for CompState {
                 );
                 return;
             }
-            let _ = client;
+            // Sandboxed clients must not monopolize session
+            // input: the object is born because it must be, but
+            // it never becomes the active inhibitor — input
+            // routing stays untouched. Silent by design; the
+            // protocol carries no refusal semantic.
+            if super::sandbox::sandboxed(client) {
+                init.init::<ZwlrInputInhibitorV1, ()>(id, ());
+                info!("input inhibition from sandboxed client ignored");
+                return;
+            }
             let obj = init.init::<ZwlrInputInhibitorV1, ()>(id, ());
             state.inhibitor = Some(obj);
             info!("input inhibitor active — other clients go dark");

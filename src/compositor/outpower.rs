@@ -52,7 +52,7 @@ impl Dispatch<ZwlrOutputPowerManagerV1, ()> for CompState {
 impl Dispatch<ZwlrOutputPowerV1, wl_output::WlOutput> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         obj: &ZwlrOutputPowerV1,
         request: op::Request,
         output: &wl_output::WlOutput,
@@ -61,6 +61,13 @@ impl Dispatch<ZwlrOutputPowerV1, wl_output::WlOutput> for CompState {
     ) {
         match request {
             op::Request::SetMode { mode } => {
+                // Sandboxed clients must not power displays off —
+                // screen blanking belongs to the shell's idle/lock
+                // chain. Silent ignore: the protocol knows no
+                // refusal, and confirming would be a lie.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 // Resolve the connector name the way gamma does —
                 // `state.outputs` pairs each wl_output with its
                 // kernel name.

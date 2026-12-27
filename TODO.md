@@ -86,6 +86,24 @@ roadmap.
 
 ## Landed, live verification pending
 
+- **Sandbox boundary for privileged protocols** — clients
+  tagged through `wp_security_context_v1` (flatpak and
+  future sandbox engines) are now denied the privileged
+  protocol surface, mirroring the wlroots/sway reference
+  set: screen capture answers `failed`/`stopped`, clipboard
+  control stays silent both ways, virtual input is dropped,
+  layer surfaces never map, session-lock is refused
+  `finished`, input-method/foreign-toplevel/workspace/
+  xdg-output feeds never start, output management fails on
+  apply/test, gamma fails, power/input-inhibit/keyboard-
+  inhibit/DRM-lease stay inert. Host clients — everything
+  on the main socket, portals included — are unaffected.
+  Enforcement is request-level (wayland-server cannot
+  filter registry globals per client) and pinned by the
+  policy unit tests in `compositor/sandbox.rs`. Open:
+  live verification with a real flatpak — capture must
+  fail inside the sandbox while the portal path and every
+  host shell component keep working.
 - **Video freeze / Firefox pacing** — subsurface frame
   callbacks are drained recursively at present; the nested
   repro (subvideo battery) proves the pacing lockstep. Open:

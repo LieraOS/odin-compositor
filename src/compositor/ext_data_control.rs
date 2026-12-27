@@ -91,7 +91,7 @@ impl Dispatch<ExtDataControlSourceV1, CtrlSrcData> for CompState {
 impl Dispatch<ExtDataControlDeviceV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ExtDataControlDeviceV1,
         request: dcd::Request,
         _: &(),
@@ -100,9 +100,17 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for CompState {
     ) {
         match request {
             dcd::Request::SetSelection { source } => {
+                // Sandboxed clients must not seize the clipboard —
+                // read and write sides are both denied.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 state.set_selection(source.map(SelSrc::CtrlExt));
             }
             dcd::Request::SetPrimarySelection { source } => {
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 state.set_primary(source.map(SelSrc::CtrlExt));
             }
             dcd::Request::Destroy => {
@@ -155,6 +163,11 @@ impl CompState {
         let Some(client) = dev.client() else {
             return;
         };
+        // Sandboxed clients must not observe the clipboard —
+        // same silent-device policy as the wlr data-control path.
+        if super::sandbox::sandboxed(&client) {
+            return;
+        }
         let src: Option<SelSrc> = if primary {
             self.primary.clone()
         } else {

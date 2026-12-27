@@ -135,7 +135,7 @@ fn send_buffer_offer(frame: &ZwlrScreencopyFrameV1, w: u32, h: u32) {
 impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         frame: &ZwlrScreencopyFrameV1,
         request: scf::Request,
         data: &FrameData,
@@ -144,6 +144,15 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for CompState {
     ) {
         match request {
             scf::Request::Copy { buffer } | scf::Request::CopyWithDamage { buffer } => {
+                // Sandboxed clients never receive pixels — the
+                // frame exists because objects must be born, but
+                // the copy itself fails honestly on the wire.
+                // Portal-mediated capture keeps working: the
+                // portal is a host process and passes here.
+                if super::sandbox::sandboxed(client) {
+                    frame.failed();
+                    return;
+                }
                 if data.used.swap(true, Ordering::SeqCst) {
                     frame.failed();
                     return;

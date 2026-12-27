@@ -75,6 +75,7 @@ pub mod render;
 mod scanout;
 mod opaque_cover;
 pub mod screencopy;
+pub mod sandbox;
 pub mod seat;
 pub mod security_context;
 pub mod session_lock;

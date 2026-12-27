@@ -91,7 +91,7 @@ impl Dispatch<ZwlrDataControlSourceV1, CtrlSrcData> for CompState {
 impl Dispatch<ZwlrDataControlDeviceV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ZwlrDataControlDeviceV1,
         request: dcd::Request,
         _: &(),
@@ -100,9 +100,17 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for CompState {
     ) {
         match request {
             dcd::Request::SetSelection { source } => {
+                // A sandboxed client must not seize the clipboard
+                // either — read and write sides are both denied.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 state.set_selection(source.map(SelSrc::Ctrl));
             }
             dcd::Request::SetPrimarySelection { source } => {
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 state.set_primary(source.map(SelSrc::Ctrl));
             }
             dcd::Request::Destroy => {
@@ -197,6 +205,13 @@ impl CompState {
     fn ctrl_offer_to(&mut self, dev: &ZwlrDataControlDeviceV1, primary: bool) {
         let handle = self.dh.clone();
         let Some(client) = dev.client() else { return };
+        // Sandboxed clients must not observe the clipboard — not
+        // even its emptiness pattern. The device object exists
+        // (objects must be born) but stays permanently silent,
+        // which is indistinguishable from an empty desktop.
+        if super::sandbox::sandboxed(&client) {
+            return;
+        }
         let src: Option<SelSrc> = if primary {
             self.primary.clone()
         } else {

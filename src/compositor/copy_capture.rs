@@ -220,7 +220,7 @@ impl Dispatch<ExtImageCaptureSourceV1, CapSrc> for CompState {
 impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ExtImageCopyCaptureManagerV1,
         request: ccm::Request,
         _: &(),
@@ -233,6 +233,23 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for CompState {
                 source,
                 options,
             } => {
+                // Sandboxed clients get no capture pipeline at
+                // all: the session object must still be born (an
+                // uninit'd object panics the backend), then goes
+                // straight to `stopped` — the protocol's honest
+                // permanent state, same answer a dead source gets.
+                if super::sandbox::sandboxed(client) {
+                    init.init::<ExtImageCopyCaptureSessionV1, SessData>(
+                        session,
+                        SessData {
+                            src: CapSrc::Output(String::new()),
+                            paint_cursors: false,
+                            frame_live: AtomicBool::new(false),
+                        },
+                    )
+                    .stopped();
+                    return;
+                }
                 // The id must be born on every path — an uninit'd
                 // object panics the wayland backend and kills the
                 // whole compositor, not just the client.

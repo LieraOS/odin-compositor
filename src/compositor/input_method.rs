@@ -51,7 +51,7 @@ pub struct ImData {
 impl Dispatch<ZwpInputMethodManagerV2, ()> for CompState {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &ZwpInputMethodManagerV2,
         request: imm::Request,
         _: &(),
@@ -61,6 +61,14 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for CompState {
         match request {
             imm::Request::GetInputMethod { input_method, .. } => {
                 let im = init.init::<ZwpInputMethodV2, ImData>(input_method, ImData::default());
+                // Sandboxed clients must not become the input
+                // method — the IM keyboard grab is a keylogger by
+                // design, so the object is born but never
+                // registered: activation, grabs and commit routing
+                // all key off state.im and stay unreachable.
+                if super::sandbox::sandboxed(client) {
+                    return;
+                }
                 // One IM per seat — a second grabs the slot and
                 // the previous one gets `unavailable`, the
                 // protocol's own eviction notice.
